@@ -33,6 +33,7 @@ templates/
 data/
 
 # Logs
+logs/
 logs/*.log
 *.log
 !logs/.gitkeep

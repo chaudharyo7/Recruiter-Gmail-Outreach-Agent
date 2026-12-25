@@ -1324,11 +1324,18 @@ class TestRecruiterOutreachAgent(unittest.TestCase):
 
             # --- Condition 1: Successful Gmail API response immediately produces SENT ---
             mock_service = MagicMock()
-            mock_service.users().messages().send().execute.side_effect = [
-                {'id': 'msg_001'},
-                {'id': 'msg_002'},
-                {'id': 'msg_003'}
-            ]
+            id_by_recipient = {
+                b'recipient1@test.com': 'msg_001',
+                b'recipient2@test.com': 'msg_002',
+                b'recipient3@test.com': 'msg_003',
+            }
+            def deterministic_send(userId, body):
+                raw_bytes = base64.urlsafe_b64decode(body.get('raw', '').encode('utf-8'))
+                m = MagicMock()
+                msg_id = next((mid for addr, mid in id_by_recipient.items() if addr in raw_bytes), 'msg_unknown')
+                m.execute.return_value = {'id': msg_id}
+                return m
+            mock_service.users().messages().send.side_effect = deterministic_send
 
             recipients = ['recipient1@test.com', 'recipient2@test.com', 'recipient3@test.com']
             all_records, submitted = process_recipients_concurrently(
