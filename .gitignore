@@ -26,11 +26,15 @@ __pycache__/
 attachments/*.pdf
 *.pdf
 
-# Email templates (personal signatures & contact details)
-templates/
+# Ignore local data and templates by default
+data/*
+templates/*
 
-# Recruiter contacts and email backup directory
-data/
+# Allow safe sample files
+!data/README.md
+!data/recruiter_contacts.example.csv
+!templates/README.md
+!templates/template.example.html
 
 # Logs
 logs/
