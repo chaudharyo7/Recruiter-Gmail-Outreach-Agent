@@ -3,10 +3,10 @@
 import os
 import re
 from datetime import datetime
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional, Tuple
 
 
-_SUCCESS_STATUSES = {"SENT", "SUBMITTED"}
+_DIRECT_ACCEPTED_STATUSES = {"SENT", "SUBMITTED", "UNKNOWN"}
 
 
 def parse_log_timestamp(ts_str: str) -> Optional[datetime]:
@@ -25,18 +25,20 @@ def parse_log_timestamp(ts_str: str) -> Optional[datetime]:
         return None
 
 
-def read_sent_timestamps_from_log(log_path: str) -> List[float]:
-    """Read successful send timestamps directly from outreach.log.
+def read_quota_timestamps_from_log(log_path: str) -> Tuple[List[float], List[float]]:
+    """Read counted submission timestamps and uncertain timestamps from outreach.log.
 
-    Matches existing outreach.log entries formatted as:
-        YYYY-MM-DD HH:MM:SS | recipient | SENT | Subject: ... | ID: <id> | Submitted: HH:MM:SS | Bounce: N/A | Error: None
-
-    Counts entries whose status is SENT (or legacy SUBMITTED) and skips failed/bounced/invalid/dry-run records.
+    Counts every entry accepted by Gmail (`SENT`, legacy `SUBMITTED`/`UNKNOWN`, and
+    `UNDELIVERED`/`BOUNCED` which bounced only after Gmail accepted submission) plus
+    conservative `UNCERTAIN` entries until reconciled.
+    Excludes `FAILED_TO_SUBMIT`, `INVALID`, and `dry_run_*` entries.
     """
     if not log_path or not os.path.exists(log_path):
-        return []
+        return [], []
 
-    timestamps: List[float] = []
+    accepted_timestamps: List[float] = []
+    uncertain_timestamps: List[float] = []
+
     with open(log_path, "r", encoding="utf-8") as f:
         for line in f:
             raw = line.strip()
@@ -46,31 +48,40 @@ def read_sent_timestamps_from_log(log_path: str) -> List[float]:
             if len(parts) < 3:
                 continue
 
-            status = parts[2].upper()
-            if status not in _SUCCESS_STATUSES:
+            status_upper = parts[2].upper()
+            is_bounced = status_upper.startswith("UNDELIVERED") or status_upper == "BOUNCED"
+            is_accepted = status_upper in _DIRECT_ACCEPTED_STATUSES or is_bounced
+            is_uncertain = status_upper == "UNCERTAIN"
+
+            if not (is_accepted or is_uncertain):
                 continue
 
-            # Ignore dry-run or bounced entries if present
-            skip_entry = False
+            is_dry_run = False
             for p in parts[3:]:
-                if p.startswith("Bounce:") or p.startswith("Bounce-Time:"):
-                    bounce_val = re.sub(r"^(?:Bounce|Bounce-Time):\s*", "", p).strip()
-                    if bounce_val and bounce_val != "N/A":
-                        skip_entry = True
-                        break
-                elif p.startswith("ID:") or p.startswith("Message-ID:"):
+                if p.startswith("ID:") or p.startswith("Message-ID:"):
                     mid_val = re.sub(r"^(?:ID|Message-ID):\s*", "", p).strip()
                     if mid_val.startswith("dry_run_"):
-                        skip_entry = True
+                        is_dry_run = True
                         break
-            if skip_entry:
+            if is_dry_run:
                 continue
 
             dt = parse_log_timestamp(parts[0])
             if dt is not None:
-                timestamps.append(dt.timestamp())
+                if is_uncertain:
+                    uncertain_timestamps.append(dt.timestamp())
+                else:
+                    accepted_timestamps.append(dt.timestamp())
 
-    return timestamps
+    return accepted_timestamps, uncertain_timestamps
+
+
+def read_sent_timestamps_from_log(log_path: str) -> List[float]:
+    """Return combined accepted (including bounced-after-submission) and uncertain timestamps."""
+    accepted, uncertain = read_quota_timestamps_from_log(log_path)
+    combined = accepted + uncertain
+    combined.sort()
+    return combined
 
 
 def compute_rolling_usage(
@@ -78,12 +89,14 @@ def compute_rolling_usage(
     active_reservations: Iterable[float],
     now_ts: float,
     window_seconds: float,
+    uncertain_timestamps: Iterable[float] = (),
 ) -> dict:
-    """Compute rolling-window counts and sorted timestamps from accepted + active reservations."""
+    """Compute rolling-window counts and sorted timestamps from accepted, active, and uncertain entries."""
     cutoff_ts = now_ts - max(0.0, float(window_seconds))
     counted_timestamps: List[float] = []
     accepted_count = 0
     reserved_count = 0
+    uncertain_count = 0
 
     for ts in sent_timestamps:
         if ts > cutoff_ts:
@@ -95,12 +108,18 @@ def compute_rolling_usage(
             reserved_count += 1
             counted_timestamps.append(ts)
 
+    for ts in uncertain_timestamps:
+        if ts > cutoff_ts:
+            uncertain_count += 1
+            counted_timestamps.append(ts)
+
     counted_timestamps.sort()
-    total_used = accepted_count + reserved_count
+    total_used = accepted_count + reserved_count + uncertain_count
 
     return {
         "accepted_count": accepted_count,
         "reserved_count": reserved_count,
+        "uncertain_count": uncertain_count,
         "total_used": total_used,
         "counted_timestamps": counted_timestamps,
     }

@@ -8,6 +8,7 @@ from .rolling_window import (
     calculate_recovery_info,
     compute_rolling_usage,
     parse_log_timestamp,
+    read_quota_timestamps_from_log,
     read_sent_timestamps_from_log,
 )
 
@@ -17,6 +18,7 @@ __all__ = [
     "ReservationDecision",
     "QuotaManager",
     "parse_log_timestamp",
+    "read_quota_timestamps_from_log",
     "read_sent_timestamps_from_log",
     "calculate_next_available_at",
     "calculate_recovery_info",

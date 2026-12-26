@@ -19,6 +19,7 @@ class QuotaStatus:
     remaining_allowance: int
     can_send: bool
     is_paused: bool
+    uncertain_count: int = 0
     pause_reason: Optional[str] = None
     next_available_at: Optional[datetime] = None
     oldest_expiry_at: Optional[datetime] = None

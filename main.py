@@ -2,6 +2,7 @@ import os
 import re
 import csv
 import sys
+import json
 import math
 import time
 import html
@@ -21,7 +22,7 @@ from collections import deque
 from contextlib import contextmanager, ExitStack
 from datetime import datetime, timedelta, timezone
 
-from gmail_security import QuotaManager, QuotaStatus, SecurityConfig
+from gmail_security import QuotaManager, QuotaStatus, SecurityConfig, parse_log_timestamp
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.mime.application import MIMEApplication
@@ -142,11 +143,35 @@ class Config:
             defaults=['data/recruiter_contacts.csv']
         )
 
-        # WORKERS & PERFORMANCE (internal retry/pacing defaults; NUM_WORKERS user-configurable)
+        # WORKERS & PERFORMANCE (internal retry/pacing defaults; NUM_WORKERS & GMAIL_MAX_SENDS_PER_MINUTE user-configurable)
         self.num_workers: int = parse_int(get_val('NUM_WORKERS'), default=3, min_val=1)
         self.max_retries: int = parse_int(get_val('MAX_RETRIES'), default=3, min_val=0)
         self.retry_backoff_seconds: float = parse_float(get_val('RETRY_BACKOFF_SECONDS'), default=5.0, min_val=0.0)
-        self.gmail_api_request_delay: float = parse_float(get_val('GMAIL_API_REQUEST_DELAY'), default=1.5, min_val=0.0)
+        raw_req_delay = get_val('GMAIL_API_REQUEST_DELAY')
+        self._has_explicit_request_delay: bool = raw_req_delay is not None and str(raw_req_delay).strip() != ''
+        self.gmail_api_request_delay: float = parse_float(raw_req_delay, default=1.5, min_val=0.0)
+
+        self._gmail_max_sends_per_minute_error: Optional[str] = None
+        self._has_explicit_max_sends_per_minute: bool = False
+        raw_send_rate = get_val('GMAIL_MAX_SENDS_PER_MINUTE')
+        if raw_send_rate is None or str(raw_send_rate).strip() == '':
+            self.gmail_max_sends_per_minute: float = 40.0
+        else:
+            self._has_explicit_max_sends_per_minute = True
+            try:
+                parsed_rate = float(str(raw_send_rate).strip())
+                if not math.isfinite(parsed_rate):
+                    self._gmail_max_sends_per_minute_error = (
+                        f"GMAIL_MAX_SENDS_PER_MINUTE must be a finite positive number > 0, got {raw_send_rate!r}"
+                    )
+                    self.gmail_max_sends_per_minute = 0.0
+                else:
+                    self.gmail_max_sends_per_minute = parsed_rate
+            except (ValueError, TypeError):
+                self._gmail_max_sends_per_minute_error = (
+                    f"GMAIL_MAX_SENDS_PER_MINUTE must be a positive number > 0, got {raw_send_rate!r}"
+                )
+                self.gmail_max_sends_per_minute = 0.0
 
         # GMAIL SENDING SECURITY ENGINE (only 2 environment variables)
         self.security: SecurityConfig = SecurityConfig.from_env(get_val)
@@ -175,6 +200,7 @@ class Config:
         # LOGGING
         self.logging_enabled: bool = parse_bool(get_val('LOGGING_ENABLED'), default=True)
         self.log_file: str = get_val('LOG_FILE') or os.path.join('logs', 'outreach.log')
+        self.error_log_file: str = os.path.join(os.path.dirname(self.log_file) or 'logs', 'errors.log')
 
         # DASHBOARD
         self.dashboard_enabled: bool = parse_bool(get_val('DASHBOARD_ENABLED'), default=True)
@@ -219,6 +245,12 @@ class Config:
             raise ValueError(f"RETRY_BACKOFF_SECONDS must be >= 0, got {self.retry_backoff_seconds}")
         if self.gmail_api_request_delay < 0:
             raise ValueError(f"GMAIL_API_REQUEST_DELAY must be >= 0, got {self.gmail_api_request_delay}")
+        if self._gmail_max_sends_per_minute_error is not None:
+            raise ValueError(self._gmail_max_sends_per_minute_error)
+        if not math.isfinite(self.gmail_max_sends_per_minute) or self.gmail_max_sends_per_minute <= 0:
+            raise ValueError(
+                f"GMAIL_MAX_SENDS_PER_MINUTE must be a positive number > 0, got {self.gmail_max_sends_per_minute}"
+            )
         if self.dashboard_refresh_rate <= 0:
             raise ValueError(f"DASHBOARD_REFRESH_RATE must be > 0, got {self.dashboard_refresh_rate}")
         if self.bounce_check_delay_seconds < 0:
@@ -255,13 +287,14 @@ CREDENTIALS_FILE = _CONFIG.gmail_credentials_file
 TOKEN_FILE = _CONFIG.gmail_token_file
 LOG_DIR = os.path.dirname(_CONFIG.log_file) or 'logs'
 LOG_FILE = _CONFIG.log_file
+ERRORS_LOG_FILE = _CONFIG.error_log_file
 BOUNCE_CHECK_DELAY_SECONDS = _CONFIG.bounce_check_delay_seconds
 DEFAULT_EXCEL_DIRECTORY = _CONFIG.excel_directory_file
 NUM_WORKERS = _CONFIG.num_workers
 DUPLICATE_CHECK_ENABLED = _CONFIG.duplicate_check_enabled
 DUPLICATE_COOLDOWN_DAYS = _CONFIG.duplicate_cooldown_days
 
-EMAIL_REGEX = re.compile(r'^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$')
+EMAIL_REGEX = re.compile(r'^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+\Z')
 SUBJECT_REGEX = re.compile(r'<!--\s*Subject:\s*(.+?)\s*-->', re.IGNORECASE)
 BOUNCE_SENDER_KEYWORDS = ['mailer-daemon', 'mail delivery subsystem', 'postmaster']
 
@@ -393,10 +426,6 @@ class OutreachLogger:
         """Flush any buffered log records to disk synchronously."""
         with self._io_lock:
             return self._flush_io_locked()
-
-    def log_event(self, level: str, message: str) -> None:
-        """No-op: outreach.log must strictly contain only email records (no events, auth logs, or debug lines)."""
-        pass
 
     def log_email_record(self, record: Dict[str, Any], force_flush: bool = False) -> None:
         """Append exactly one physical log line for an email."""
@@ -634,20 +663,110 @@ class OutreachLogger:
         return unconfirmed
 
 
-def parse_log_timestamp(ts_str: str) -> Optional[datetime]:
-    """Parse timestamp string from outreach.log into datetime object."""
-    if not ts_str:
-        return None
-    cleaned = ts_str.strip()
-    for fmt in ('%Y-%m-%d %H:%M:%S', '%Y-%m-%d %H:%M', '%Y-%m-%d'):
+_SENSITIVE_PATTERNS = [
+    (re.compile(r'(Bearer\s+)[A-Za-z0-9\-._~+/]+=*', re.IGNORECASE), r'\1[REDACTED]'),
+    (re.compile(r'\bya29\.[A-Za-z0-9\-_]+'), '[REDACTED_TOKEN]'),
+    (re.compile(r'\b1//[A-Za-z0-9\-_]+'), '[REDACTED_REFRESH_TOKEN]'),
+    (
+        re.compile(
+            r'(["\']?(?:access_token|refresh_token|client_secret|id_token|authorization)["\']?\s*[:=]\s*["\']?)[^"\',\s}]+',
+            re.IGNORECASE,
+        ),
+        r'\1[REDACTED]',
+    ),
+]
+
+
+def scrub_sensitive_error_text(text: Any, max_len: int = 240) -> str:
+    """Sanitize error text to a single line and redact any OAuth tokens or secrets."""
+    cleaned = sanitize_log_field(text)
+    if cleaned == "None":
+        return "None"
+    for pattern, repl in _SENSITIVE_PATTERNS:
+        cleaned = pattern.sub(repl, cleaned)
+    if max_len > 3 and len(cleaned) > max_len:
+        return cleaned[: max_len - 3] + "..."
+    return cleaned
+
+
+class RetryErrorLogger:
+    """Thread-safe append-only logger for retry attempts, Gmail API errors, and shared cooldowns.
+    Writes structured single-line entries to logs/errors.log without ever crashing email sending.
+    """
+
+    def __init__(self, log_path: Optional[str] = None):
+        self.log_path = log_path or ERRORS_LOG_FILE
+        self.log_dir = os.path.dirname(self.log_path)
+        self._lock = threading.Lock()
         try:
-            return datetime.strptime(cleaned, fmt)
-        except ValueError:
+            if self.log_dir:
+                os.makedirs(self.log_dir, exist_ok=True)
+        except Exception:
             pass
-    try:
-        return datetime.fromisoformat(cleaned)
-    except Exception:
-        return None
+
+    def log_event(
+        self,
+        event_type: str,
+        worker_id: Optional[str] = None,
+        recipient: Optional[str] = None,
+        status_code: Optional[int] = None,
+        error_reason: Optional[str] = None,
+        error_message: Optional[str] = None,
+        error_domain: Optional[str] = None,
+        attempt: Optional[int] = None,
+        max_retries: Optional[int] = None,
+        delay_seconds: Optional[float] = None,
+        retry_after: Optional[str] = None,
+        retryable: Optional[bool] = None,
+        category: Optional[str] = None,
+        outcome: Optional[str] = None,
+        timestamp: Optional[datetime] = None,
+    ) -> Optional[str]:
+        """Append one formatted diagnostic line to errors.log safely."""
+        try:
+            ts_str = (timestamp or datetime.now()).strftime('%Y-%m-%d %H:%M:%S')
+            w_str = scrub_sensitive_error_text(worker_id or 'SYSTEM', max_len=24)
+            rec_str = scrub_sensitive_error_text(recipient or '-', max_len=120)
+            ev_str = scrub_sensitive_error_text(event_type or 'ERROR', max_len=32)
+
+            if status_code is not None:
+                http_str = f"HTTP {status_code}"
+            elif ev_str in ('COOLDOWN_STARTED', 'COOLDOWN_ENDED'):
+                http_str = "COOLDOWN"
+            else:
+                http_str = "HTTP N/A"
+
+            fields: List[str] = [ts_str, w_str, rec_str, ev_str, http_str]
+            if error_reason:
+                fields.append(f"reason={scrub_sensitive_error_text(error_reason, max_len=100)}")
+            if error_domain:
+                fields.append(f"domain={scrub_sensitive_error_text(error_domain, max_len=60)}")
+            if error_message and error_message != "None":
+                fields.append(f"message={scrub_sensitive_error_text(error_message, max_len=200)}")
+            if attempt is not None:
+                att_val = f"{attempt}/{max_retries}" if max_retries is not None else str(attempt)
+                fields.append(f"attempt={att_val}")
+            if delay_seconds is not None:
+                fields.append(f"delay={delay_seconds:.1f}s")
+            if retry_after:
+                fields.append(f"retry_after={scrub_sensitive_error_text(retry_after, max_len=48)}")
+            if retryable is not None:
+                fields.append(f"retryable={'true' if retryable else 'false'}")
+            if category:
+                fields.append(f"category={scrub_sensitive_error_text(category, max_len=40)}")
+            if outcome:
+                fields.append(f"outcome={scrub_sensitive_error_text(outcome, max_len=48)}")
+
+            line = " | ".join(fields)
+            with self._lock:
+                if self.log_dir:
+                    os.makedirs(self.log_dir, exist_ok=True)
+                with open(self.log_path, 'a', encoding='utf-8') as f:
+                    f.write(line + '\n')
+                    f.flush()
+            return line
+        except Exception:
+            return None
 
 
 def parse_log_line(line: str) -> Optional[Dict[str, Any]]:
@@ -783,6 +902,14 @@ def evaluate_recipient_eligibility(
                 'recipient': clean_email
             }
 
+        # 1b. UNCERTAIN: never automatically resend until reconciliation confirms not accepted
+        if hist.get('last_status') == 'UNCERTAIN':
+            return {
+                'action': 'UNCERTAIN_HOLD',
+                'reason': 'Previous send status is UNCERTAIN; reconciliation required before retry',
+                'recipient': clean_email
+            }
+
         # 2. Check cooldown for previously submitted emails
         last_dt = hist.get('last_submitted_dt')
         if last_dt is not None:
@@ -819,15 +946,7 @@ def evaluate_recipient_eligibility(
                     'recipient': clean_email
                 }
 
-        # 3. UNCERTAIN: never automatically resend without reconciliation confirming it was not accepted
-        if hist.get('last_status') == 'UNCERTAIN':
-            return {
-                'action': 'UNCERTAIN_HOLD',
-                'reason': 'Previous send status is UNCERTAIN; reconciliation required before retry',
-                'recipient': clean_email
-            }
-
-        # 4. FAILED_TO_SUBMIT: eligible for retry
+        # 3. FAILED_TO_SUBMIT: eligible for retry
         if hist.get('last_status') == 'FAILED_TO_SUBMIT':
             return {
                 'action': 'SEND',
@@ -1035,7 +1154,9 @@ class RecruiterDirectory:
             for email_val in self._pending_emails:
                 low = email_val.lower()
                 if low not in existing_in_sheet:
-                    ws.cell(row=next_row, column=1, value=email_val)
+                    cell = ws.cell(row=next_row, column=1, value=email_val)
+                    # Force string cell type so leading '=', '+', '-', '@' never serialize as Excel formulas
+                    cell.data_type = 's'
                     existing_in_sheet.add(low)
                     next_row += 1
                     appended += 1
@@ -1293,23 +1414,28 @@ class LiveDashboard:
 
     def set_quota_status(self, quota_status: Optional[QuotaStatus], force: bool = True) -> None:
         with self._lock:
+            effective_status = (
+                self.quota_manager.get_status()
+                if self.quota_manager is not None
+                else quota_status
+            )
             prev = self.quota_status
             changed = (
                 prev is None
-                or quota_status is None
-                or prev.total_used != quota_status.total_used
-                or prev.remaining_allowance != quota_status.remaining_allowance
-                or prev.reserved_count != quota_status.reserved_count
-                or prev.is_paused != quota_status.is_paused
+                or effective_status is None
+                or prev.total_used != effective_status.total_used
+                or prev.remaining_allowance != effective_status.remaining_allowance
+                or prev.reserved_count != effective_status.reserved_count
+                or prev.is_paused != effective_status.is_paused
             )
-            self.quota_status = quota_status
-            if quota_status is not None and quota_status.is_paused:
+            self.quota_status = effective_status
+            if effective_status is not None and effective_status.is_paused:
                 self.security_paused = True
                 self.flow_status = 'PAUSED'
-                if quota_status.pause_reason and not self.security_block_reason:
-                    self.security_block_reason = quota_status.pause_reason
-                if quota_status.next_available_at and not self.security_next_available:
-                    self.security_next_available = quota_status.next_available_at
+                if effective_status.pause_reason and not self.security_block_reason:
+                    self.security_block_reason = effective_status.pause_reason
+                if effective_status.next_available_at and not self.security_next_available:
+                    self.security_next_available = effective_status.next_available_at
             self._render_locked(force=(force and changed))
 
     def set_security_paused(
@@ -1319,8 +1445,13 @@ class LiveDashboard:
         quota_status: Optional[QuotaStatus] = None,
     ) -> None:
         with self._lock:
-            if quota_status is not None:
-                self.quota_status = quota_status
+            effective_status = (
+                self.quota_manager.get_status()
+                if self.quota_manager is not None
+                else quota_status
+            )
+            if effective_status is not None:
+                self.quota_status = effective_status
             self.security_paused = True
             self.flow_status = 'PAUSED'
             self.security_block_reason = reason
@@ -1786,6 +1917,35 @@ def is_valid_email(email_str: str) -> bool:
     return bool(EMAIL_REGEX.match(email_str.strip()))
 
 
+def _write_restricted_file(path: str, content: str, mode: int = 0o600) -> None:
+    """Atomically write sensitive file content with owner-only permissions (0600)."""
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(content)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, path)
+        try:
+            os.chmod(path, mode)
+        except OSError:
+            pass
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
 def get_gmail_service(
     credentials_file: Optional[str] = None,
     token_file: Optional[str] = None
@@ -1810,7 +1970,10 @@ def get_gmail_service(
     creds = None
     if os.path.exists(tok_path):
         try:
-            import json
+            os.chmod(tok_path, 0o600)
+        except OSError:
+            pass
+        try:
             with open(tok_path, 'r', encoding='utf-8') as tf:
                 token_data = json.load(tf)
             stored_scopes = set(token_data.get('scopes', []))
@@ -1834,11 +1997,7 @@ def get_gmail_service(
             flow = InstalledAppFlow.from_client_secrets_file(creds_path, SCOPES)
             creds = flow.run_local_server(port=0)
 
-        token_dir = os.path.dirname(tok_path)
-        if token_dir:
-            os.makedirs(token_dir, exist_ok=True)
-        with open(tok_path, 'w') as token_file:
-            token_file.write(creds.to_json())
+        _write_restricted_file(tok_path, creds.to_json(), mode=0o600)
 
     service = build('gmail', 'v1', credentials=creds)
     service._agent_credentials = creds
@@ -1966,6 +2125,16 @@ def get_cached_resume(resume_path: str) -> Tuple[str, bytes]:
     return filename, data
 
 
+def _sanitize_header_value(value: str, field_name: str, reject_newlines: bool = False) -> str:
+    """Prevent email header injection by rejecting or stripping CR/LF/NUL characters."""
+    s = str(value).replace('\x00', '')
+    if '\r' in s or '\n' in s:
+        if reject_newlines:
+            raise ValueError(f"Invalid header value in '{field_name}': newline characters are not permitted")
+        s = re.sub(r'[\r\n]+', ' ', s)
+    return s.strip()
+
+
 def create_message(
     to_email: str,
     subject: str,
@@ -1978,13 +2147,18 @@ def create_message(
     """Create a MIME message with HTML body and PDF attachment, encoded for Gmail API.
     Reuses in-memory cached resume binary data to eliminate redundant disk reads.
     """
+    safe_to = _sanitize_header_value(to_email, 'to', reject_newlines=True)
+    safe_subject = _sanitize_header_value(subject, 'subject', reject_newlines=False)
+    safe_from = _sanitize_header_value(from_email, 'from', reject_newlines=True) if from_email else None
+    safe_mid = _sanitize_header_value(rfc_message_id, 'Message-ID', reject_newlines=True) if rfc_message_id else None
+
     message = MIMEMultipart()
-    message['to'] = to_email
-    if from_email:
-        message['from'] = from_email
-    message['subject'] = subject
-    if rfc_message_id:
-        message['Message-ID'] = rfc_message_id
+    message['to'] = safe_to
+    if safe_from:
+        message['from'] = safe_from
+    message['subject'] = safe_subject
+    if safe_mid:
+        message['Message-ID'] = safe_mid
 
     # Attach HTML body
     body_part = MIMEText(html_content, 'html', 'utf-8')
@@ -1996,8 +2170,9 @@ def create_message(
     else:
         filename, data = get_cached_resume(resume_path)
 
+    safe_filename = re.sub(r'["\r\n;]+', '_', os.path.basename(str(filename))).strip() or 'attachment.pdf'
     attachment = MIMEApplication(data, _subtype='pdf')
-    attachment.add_header('Content-Disposition', 'attachment', filename=filename)
+    attachment.add_header('Content-Disposition', 'attachment', filename=safe_filename)
     message.attach(attachment)
 
     raw_message = base64.urlsafe_b64encode(message.as_bytes()).decode('utf-8')
@@ -2164,36 +2339,83 @@ def _parse_retry_after(error: Any, resp: Any) -> Tuple[Optional[float], Optional
 
 
 class RateLimiter:
-    """Thread-safe non-blocking request pacer with adaptive 429/403 rate-limit backoff."""
+    """Thread-safe non-blocking request pacer enforcing combined send rate across all workers."""
 
     def __init__(
         self,
         request_delay: float = 0.0,
         num_workers: int = 1,
-        max_requests_per_second: float = 2.2
+        max_requests_per_second: Optional[float] = None,
+        max_sends_per_minute: Optional[float] = None,
+        on_cooldown_event=None,
     ):
         self.request_delay = max(0.0, float(request_delay))
         self.num_workers = max(1, int(num_workers))
-        self.max_requests_per_second = max(0.0, float(max_requests_per_second))
+        self.on_cooldown_event = on_cooldown_event
 
-        if self.request_delay <= 0.0:
+        if max_sends_per_minute is not None:
+            rpm = float(max_sends_per_minute)
+            if not math.isfinite(rpm) or rpm <= 0.0:
+                raise ValueError(f"max_sends_per_minute must be > 0, got {max_sends_per_minute}")
+            self.max_sends_per_minute: Optional[float] = rpm
+            self.max_requests_per_second: float = rpm / 60.0
+        elif max_requests_per_second is not None:
+            rps = max(0.0, float(max_requests_per_second))
+            self.max_requests_per_second = rps
+            self.max_sends_per_minute = (rps * 60.0) if rps > 0.0 else None
+        else:
+            self.max_sends_per_minute = 40.0
+            self.max_requests_per_second = 40.0 / 60.0
+
+        per_worker_spaced = (self.request_delay / self.num_workers) if self.request_delay > 0.0 else 0.0
+        rate_cap_interval = (1.0 / self.max_requests_per_second) if self.max_requests_per_second > 0.0 else 0.0
+
+        if max_sends_per_minute is not None:
+            # Explicit combined sends/minute cap always applies even when request_delay == 0.0
+            self.base_interval = max(per_worker_spaced, rate_cap_interval)
+        elif self.request_delay <= 0.0:
             self.base_interval = 0.0
         else:
-            per_worker_spaced = self.request_delay / self.num_workers
-            if self.max_requests_per_second > 0.0:
-                self.base_interval = max(per_worker_spaced, 1.0 / self.max_requests_per_second)
-            else:
-                self.base_interval = per_worker_spaced
+            self.base_interval = max(per_worker_spaced, rate_cap_interval)
 
         self._current_interval = self.base_interval
-        self._max_interval = max(2.0, self.base_interval * 4.0) if self.base_interval > 0.0 else 2.0
+        self._max_interval = max(2.5, self.base_interval * 5.0) if self.base_interval > 0.0 else 2.5
         self._lock = threading.Lock()
         self._next_slot_time = 0.0
         self._cooldown_until = 0.0
         self._cooldown_epoch = 0
+        self._cooldown_active = False
+        self._cooldown_started_mono: Optional[float] = None
+        self._last_interval_bump_mono: Optional[float] = None
         self._consecutive_successes = 0
         self.total_wait_seconds = 0.0
         self.rate_limit_hits = 0
+
+    def _emit_cooldown_event(self, payload: Optional[Dict[str, Any]]) -> None:
+        if payload is not None and self.on_cooldown_event is not None:
+            try:
+                self.on_cooldown_event(payload)
+            except Exception:
+                pass
+
+    def _pop_expired_cooldown_locked(self, now: float) -> Optional[Dict[str, Any]]:
+        if self._cooldown_active and now >= self._cooldown_until:
+            dur = max(0.0, self._cooldown_until - (self._cooldown_started_mono or now))
+            self._cooldown_active = False
+            self._cooldown_started_mono = None
+            return {
+                'type': 'COOLDOWN_ENDED',
+                'worker_id': 'SHARED',
+                'recipient': '-',
+                'duration_seconds': dur,
+            }
+        return None
+
+    def flush_expired_cooldown(self) -> None:
+        """Emit COOLDOWN_ENDED if an active shared cooldown has already elapsed."""
+        with self._lock:
+            end_ev = self._pop_expired_cooldown_locked(time.monotonic())
+        self._emit_cooldown_event(end_ev)
 
     def acquire(self, stop_event: Optional[threading.Event] = None) -> float:
         """Reserve a dispatch slot and sleep outside the lock if needed."""
@@ -2201,19 +2423,19 @@ class RateLimiter:
         while True:
             if stop_event is not None and stop_event.is_set():
                 return waited
+            end_ev = None
             with self._lock:
                 now = time.monotonic()
+                end_ev = self._pop_expired_cooldown_locked(now)
                 epoch = self._cooldown_epoch
                 earliest = max(now, self._cooldown_until)
                 if self._current_interval > 0.0:
                     scheduled = max(earliest, self._next_slot_time)
-                    max_ahead = earliest + self.num_workers * self._current_interval
-                    if scheduled > max_ahead:
-                        scheduled = max_ahead
                     self._next_slot_time = scheduled + self._current_interval
                 else:
                     scheduled = earliest
                 wait_seconds = scheduled - now
+            self._emit_cooldown_event(end_ev)
 
             if wait_seconds <= 0.0:
                 if waited > 0.0:
@@ -2230,39 +2452,235 @@ class RateLimiter:
                 time.sleep(wait_seconds)
             waited += wait_seconds
 
+            done_end_ev = None
+            should_return = False
             with self._lock:
-                if self._cooldown_epoch == epoch or time.monotonic() >= self._cooldown_until:
+                now_after = time.monotonic()
+                done_end_ev = self._pop_expired_cooldown_locked(now_after)
+                if self._cooldown_epoch == epoch or now_after >= self._cooldown_until:
                     self.total_wait_seconds += waited
-                    return waited
+                    should_return = True
+            self._emit_cooldown_event(done_end_ev)
+            if should_return:
+                return waited
 
-    def notify_rate_limit(self, cooldown_seconds: float = 1.0) -> None:
-        """Coordinate global cooldown and reduce send rate across all workers on 429/403."""
+    def notify_rate_limit(
+        self,
+        cooldown_seconds: float = 1.0,
+        worker_id: Optional[str] = None,
+        recipient: Optional[str] = None,
+        status_code: Optional[int] = None,
+        reason: Optional[str] = None,
+    ) -> None:
+        """Coordinate global cooldown (preserving longest wait) and adapt pacing on 429/403."""
+        bounded_cooldown = min(max(0.0, float(cooldown_seconds)), 60.0)
+        end_ev = None
+        start_ev = None
         with self._lock:
             now = time.monotonic()
             self.rate_limit_hits += 1
             self._consecutive_successes = 0
-            if now < self._cooldown_until:
-                return
-            bounded_cooldown = min(max(0.0, float(cooldown_seconds)), 30.0)
-            self._cooldown_epoch += 1
-            self._cooldown_until = now + bounded_cooldown
-            if self._next_slot_time < self._cooldown_until:
-                self._next_slot_time = self._cooldown_until
-            if self._current_interval <= 0.0:
-                self._current_interval = 0.25
-            else:
-                self._current_interval = min(self._max_interval, self._current_interval * 1.5)
+            end_ev = self._pop_expired_cooldown_locked(now)
+
+            prev_active = self._cooldown_active and now < self._cooldown_until
+            new_until = now + bounded_cooldown
+            extended = new_until > self._cooldown_until
+            if extended:
+                self._cooldown_until = new_until
+
+            if not prev_active or extended:
+                self._cooldown_epoch += 1
+                if self._next_slot_time < self._cooldown_until:
+                    self._next_slot_time = self._cooldown_until
+
+            if self._last_interval_bump_mono is None or (now - self._last_interval_bump_mono) >= 1.5:
+                self._last_interval_bump_mono = now
+                if self._current_interval <= 0.0:
+                    self._current_interval = 0.5
+                else:
+                    min_rate_limit_floor = self.base_interval * 2.0
+                    self._current_interval = min(
+                        self._max_interval,
+                        max(min_rate_limit_floor, self._current_interval * 1.5),
+                    )
+
+            if not prev_active and bounded_cooldown > 0.0:
+                self._cooldown_active = True
+                self._cooldown_started_mono = now
+                start_ev = {
+                    'type': 'COOLDOWN_STARTED',
+                    'worker_id': worker_id or 'SHARED',
+                    'recipient': recipient or '-',
+                    'status_code': status_code,
+                    'error_reason': reason or 'rate_limit',
+                    'delay_seconds': bounded_cooldown,
+                }
+        self._emit_cooldown_event(end_ev)
+        self._emit_cooldown_event(start_ev)
 
     def notify_success(self) -> None:
         """Gradually recover pacing rate after sustained consecutive successes."""
+        end_ev = None
         with self._lock:
+            end_ev = self._pop_expired_cooldown_locked(time.monotonic())
             self._consecutive_successes += 1
-            if self._consecutive_successes >= 10 and self._current_interval > self.base_interval:
+            if self._consecutive_successes >= 25 and self._current_interval > self.base_interval:
                 self._consecutive_successes = 0
                 new_interval = self._current_interval * 0.9
                 if new_interval <= self.base_interval + 0.01:
                     new_interval = self.base_interval
                 self._current_interval = new_interval
+        self._emit_cooldown_event(end_ev)
+
+
+_PERMANENT_ERROR_REASONS = {
+    'insufficientpermissions',
+    'forbidden',
+    'autherror',
+    'invalid_grant',
+    'invalidcredentials',
+    'unauthorized',
+    'accessnotconfigured',
+    'accountdisabled',
+    'domainpolicy',
+    'failedprecondition',
+    'invalidargument',
+    'badrequest',
+    'notfound',
+}
+_DAILY_LIMIT_ERROR_REASONS = {
+    'dailylimitexceeded',
+    'dailylimitexceededunreg',
+}
+_RATE_LIMIT_ERROR_REASONS = {
+    'ratelimitexceeded',
+    'userratelimitexceeded',
+    'concurrentlimitexceeded',
+    'toomanyrequests',
+}
+
+
+def classify_gmail_http_error(error: Any) -> Dict[str, Any]:
+    """Classify a Gmail HttpError using structured error reasons before text heuristics."""
+    resp = getattr(error, 'resp', None)
+    status_code = getattr(resp, 'status', None)
+
+    raw_reasons: List[str] = []
+    raw_domains: List[str] = []
+    api_messages: List[str] = []
+    messages: List[str] = [str(error), str(getattr(error, 'reason', '') or '')]
+    error_code = status_code
+
+    err_details = getattr(error, 'error_details', None)
+    if isinstance(err_details, list):
+        for item in err_details:
+            if isinstance(item, dict):
+                if item.get('reason'):
+                    raw_reasons.append(str(item['reason']))
+                if item.get('domain'):
+                    raw_domains.append(str(item['domain']))
+                if item.get('message'):
+                    msg_s = str(item['message'])
+                    messages.append(msg_s)
+                    api_messages.append(msg_s)
+
+    content = getattr(error, 'content', None)
+    if content:
+        try:
+            decoded = content.decode('utf-8', errors='ignore') if isinstance(content, (bytes, bytearray)) else str(content)
+            payload = json.loads(decoded)
+            if isinstance(payload, dict):
+                err_val = payload.get('error')
+                if isinstance(err_val, str) and err_val.strip():
+                    raw_reasons.append(err_val)
+                elif isinstance(err_val, dict):
+                    if err_val.get('code') is not None:
+                        error_code = err_val.get('code')
+                    if err_val.get('status'):
+                        raw_reasons.append(str(err_val['status']))
+                    if err_val.get('domain'):
+                        raw_domains.append(str(err_val['domain']))
+                    if err_val.get('message'):
+                        msg_s = str(err_val['message'])
+                        messages.append(msg_s)
+                        api_messages.append(msg_s)
+                    for sub in err_val.get('errors') or []:
+                        if isinstance(sub, dict):
+                            if sub.get('reason'):
+                                raw_reasons.append(str(sub['reason']))
+                            if sub.get('domain'):
+                                raw_domains.append(str(sub['domain']))
+                            if sub.get('message'):
+                                msg_s = str(sub['message'])
+                                messages.append(msg_s)
+                                api_messages.append(msg_s)
+        except Exception:
+            if isinstance(content, (bytes, bytearray)):
+                messages.append(content.decode('utf-8', errors='ignore'))
+            else:
+                messages.append(str(content))
+
+    ordered_reasons = list(dict.fromkeys(r.strip() for r in raw_reasons if r and str(r).strip()))
+    ordered_domains = list(dict.fromkeys(d.strip() for d in raw_domains if d and str(d).strip()))
+    reasons = {r.lower() for r in ordered_reasons}
+    msg_lower = " ".join(messages).lower()
+    primary_message = (
+        api_messages[0]
+        if api_messages
+        else (getattr(error, 'reason', None) or str(error))
+    )
+
+    is_auth_failure = (
+        status_code == 401
+        or bool(reasons & {'autherror', 'invalid_grant', 'invalidcredentials', 'unauthorized'})
+        or 'invalid_grant' in msg_lower
+    )
+    is_perm_reason = (
+        bool(reasons & _PERMANENT_ERROR_REASONS)
+        or 'insufficient permission' in msg_lower
+        or 'insufficient authentication scopes' in msg_lower
+    )
+    is_daily_limit = False
+    is_rate_limit = False
+    is_transient = False
+    is_permanent = False
+
+    if is_auth_failure or is_perm_reason or status_code in (400, 404):
+        is_permanent = True
+    elif status_code in (403, 429) and (
+        bool(reasons & _DAILY_LIMIT_ERROR_REASONS)
+        or ('quotaexceeded' in reasons and any(k in msg_lower for k in ('daily', 'limit for sending mail', 'sending quota')))
+        or any(k in msg_lower for k in ('dailylimitexceeded', 'daily limit', 'daily user sending quota', 'limit for sending mail'))
+    ):
+        is_daily_limit = True
+    elif status_code == 429:
+        is_rate_limit = True
+        is_transient = True
+    elif status_code == 403 and (
+        bool(reasons & _RATE_LIMIT_ERROR_REASONS)
+        or 'quotaexceeded' in reasons
+        or (not reasons and any(k in msg_lower for k in ('rate limit', 'user-rate limit', 'too many requests', 'concurrent', 'quota exceeded')))
+    ):
+        is_rate_limit = True
+        is_transient = True
+    elif status_code in (500, 502, 503, 504):
+        is_transient = True
+    elif status_code is not None and 400 <= status_code < 500:
+        is_permanent = True
+
+    return {
+        'status_code': status_code,
+        'error_code': error_code,
+        'reasons': reasons,
+        'error_reason': ", ".join(ordered_reasons) if ordered_reasons else "unknown",
+        'error_domain': ", ".join(ordered_domains) if ordered_domains else None,
+        'error_message': scrub_sensitive_error_text(primary_message),
+        'is_auth_failure': is_auth_failure,
+        'is_daily_limit': is_daily_limit,
+        'is_rate_limit': is_rate_limit,
+        'is_transient': is_transient,
+        'is_permanent': is_permanent,
+    }
 
 
 def execute_with_retry(
@@ -2273,16 +2691,20 @@ def execute_with_retry(
     rate_limiter: Optional[RateLimiter] = None,
     on_event=None,
     stop_event: Optional[threading.Event] = None,
-    retry_on_network_error: bool = True
+    retry_on_network_error: bool = True,
+    max_total_retry_seconds: float = 60.0,
+    worker_id: Optional[str] = None,
+    recipient: Optional[str] = None,
 ) -> Any:
-    """Execute an API call with exponential backoff for transient HTTP errors.
-    Retries on transient HTTP 429/403 quota/5xx errors; never retries known long-window
-    account restrictions or permanent 400/401/404/permission errors.
+    """Execute an API call with bounded exponential backoff + jitter for transient HTTP errors.
+    Uses structured Gmail error reasons: retries transient 429/403 rate limits and 5xx errors;
+    never retries confirmed daily quota limits, permission failures, or auth errors like invalid_grant.
     When retry_on_network_error=False (for non-idempotent send calls), ambiguous network
     timeouts raise UncertainSendError instead of blindly resending.
     """
     delay = initial_delay
     last_err = None
+    total_retry_waited = 0.0
 
     for attempt in range(max_retries + 1):
         if stop_event is not None and stop_event.is_set():
@@ -2297,31 +2719,41 @@ def execute_with_retry(
                     raise last_err
                 raise InterruptedError("Sending paused due to Gmail restriction or quota limit")
 
+        if attempt > 0 and on_event is not None:
+            on_event({
+                'type': 'retry_started',
+                'attempt': attempt,
+                'max_retries': max_retries,
+                'worker_id': worker_id,
+                'recipient': recipient,
+            })
+
         try:
             res = api_call_fn()
             if rate_limiter is not None:
                 rate_limiter.notify_success()
             if attempt > 0 and on_event is not None:
-                on_event({'type': 'retry_succeeded', 'attempt': attempt})
+                on_event({
+                    'type': 'retry_succeeded',
+                    'attempt': attempt,
+                    'max_retries': max_retries,
+                    'worker_id': worker_id,
+                    'recipient': recipient,
+                })
             return res
         except HttpError as error:
             resp = getattr(error, 'resp', None)
-            status_code = getattr(resp, 'status', None)
-            err_text = str(error).lower()
-            is_daily_limit = (
-                status_code == 403 and ('dailylimitexceeded' in err_text or 'daily limit' in err_text)
-            )
-            is_rate_limit = (status_code == 429)
-            if status_code == 403 and not is_daily_limit:
-                if (
-                    'quota' in err_text
-                    or 'rate' in err_text
-                    or 'limit' in err_text
-                    or 'too many' in err_text
-                ):
-                    is_rate_limit = True
+            cls_info = classify_gmail_http_error(error)
+            status_code = cls_info['status_code']
+            is_daily_limit = cls_info['is_daily_limit']
+            is_rate_limit = cls_info['is_rate_limit']
 
             retry_after_secs, retry_after_wall, retry_after_dt = _parse_retry_after(error, resp)
+            retry_after_display = (
+                f"{retry_after_secs:.1f}s ({retry_after_wall})"
+                if retry_after_secs is not None and retry_after_wall
+                else (f"{retry_after_secs:.1f}s" if retry_after_secs is not None else retry_after_wall)
+            )
 
             # Known account restriction: daily limit or long-window (>60s) Retry-After
             if is_daily_limit or (is_rate_limit and retry_after_secs is not None and retry_after_secs > 60.0):
@@ -2330,9 +2762,19 @@ def execute_with_retry(
                     on_event({
                         'type': 'long_restriction',
                         'status_code': status_code,
+                        'error_code': cls_info['error_code'],
+                        'error_reason': cls_info['error_reason'],
+                        'error_domain': cls_info['error_domain'],
+                        'error_message': cls_info['error_message'],
+                        'attempt': attempt,
+                        'max_retries': max_retries,
                         'retry_after_seconds': retry_after_secs,
                         'retry_after_wall': retry_after_wall,
+                        'retry_after_display': retry_after_display,
                         'retry_after_dt': until_dt,
+                        'is_daily_limit': is_daily_limit,
+                        'worker_id': worker_id,
+                        'recipient': recipient,
                         'error': str(error),
                     })
                 raise KnownRestrictionError(
@@ -2341,21 +2783,66 @@ def execute_with_retry(
                     retry_after_dt=until_dt,
                 ) from error
 
-            is_transient = is_rate_limit or status_code in (500, 502, 503, 504)
-            if is_transient and attempt < max_retries:
-                wait_delay = delay
+            if cls_info['is_transient'] and attempt < max_retries:
+                bounded_backoff = min(delay, 30.0) if delay > 0 else 0.0
                 if retry_after_secs is not None:
-                    wait_delay = max(wait_delay, retry_after_secs)
+                    wait_delay = max(bounded_backoff, retry_after_secs)
+                else:
+                    wait_delay = bounded_backoff
 
-                wait_delay = min(wait_delay, 30.0) if wait_delay > 0 else 0.0
                 jittered = wait_delay * random.uniform(0.85, 1.15) if wait_delay > 0 else 0.0
+                if retry_after_secs is not None and retry_after_secs > 0:
+                    jittered = max(jittered, retry_after_secs)
+
+                budget_exhausted = False
+                if max_total_retry_seconds > 0:
+                    remaining_budget = max_total_retry_seconds - total_retry_waited
+                    if remaining_budget <= 0 or (retry_after_secs is not None and retry_after_secs > remaining_budget):
+                        budget_exhausted = True
+                    else:
+                        jittered = min(jittered, remaining_budget)
+                        if retry_after_secs is not None and retry_after_secs > 0:
+                            jittered = max(jittered, min(retry_after_secs, remaining_budget))
+
+                if budget_exhausted:
+                    if on_event is not None:
+                        on_event({
+                            'type': 'retry_failed' if attempt > 0 else 'error_occurred',
+                            'status_code': status_code,
+                            'error_code': cls_info['error_code'],
+                            'error_reason': cls_info['error_reason'],
+                            'error_domain': cls_info['error_domain'],
+                            'error_message': cls_info['error_message'],
+                            'is_permanent': cls_info['is_permanent'],
+                            'is_rate_limit': is_rate_limit,
+                            'attempt': attempt,
+                            'max_retries': max_retries,
+                            'retry_after_display': retry_after_display,
+                            'worker_id': worker_id,
+                            'recipient': recipient,
+                            'error': str(error),
+                        })
+                    raise
+
+                total_retry_waited += jittered
+
                 if is_rate_limit and rate_limiter is not None:
-                    rate_limiter.notify_rate_limit(cooldown_seconds=jittered)
+                    rate_limiter.notify_rate_limit(
+                        cooldown_seconds=jittered,
+                        worker_id=worker_id,
+                        recipient=recipient,
+                        status_code=status_code,
+                        reason=cls_info['error_reason'],
+                    )
 
                 if on_event is not None:
                     on_event({
                         'type': 'retry_scheduled',
                         'status_code': status_code,
+                        'error_code': cls_info['error_code'],
+                        'error_reason': cls_info['error_reason'],
+                        'error_domain': cls_info['error_domain'],
+                        'error_message': cls_info['error_message'],
                         'is_rate_limit': is_rate_limit,
                         'is_network': False,
                         'attempt': attempt + 1,
@@ -2363,6 +2850,9 @@ def execute_with_retry(
                         'wait_seconds': jittered,
                         'retry_after_seconds': retry_after_secs,
                         'retry_after_wall': retry_after_wall,
+                        'retry_after_display': retry_after_display,
+                        'worker_id': worker_id,
+                        'recipient': recipient,
                         'error': str(error),
                     })
 
@@ -2371,9 +2861,35 @@ def execute_with_retry(
                         stop_event.wait(jittered)
                     else:
                         time.sleep(jittered)
+                if on_event is not None and (stop_event is None or not stop_event.is_set()):
+                    on_event({
+                        'type': 'retry_woke',
+                        'attempt': attempt + 1,
+                        'max_retries': max_retries,
+                        'worker_id': worker_id,
+                        'recipient': recipient,
+                    })
                 delay *= backoff_factor
                 last_err = error
                 continue
+
+            if on_event is not None:
+                on_event({
+                    'type': 'retry_failed' if attempt > 0 else 'error_occurred',
+                    'status_code': status_code,
+                    'error_code': cls_info['error_code'],
+                    'error_reason': cls_info['error_reason'],
+                    'error_domain': cls_info['error_domain'],
+                    'error_message': cls_info['error_message'],
+                    'is_permanent': cls_info['is_permanent'],
+                    'is_rate_limit': is_rate_limit,
+                    'attempt': attempt,
+                    'max_retries': max_retries,
+                    'retry_after_display': retry_after_display,
+                    'worker_id': worker_id,
+                    'recipient': recipient,
+                    'error': str(error),
+                })
             raise
         except (ConnectionError, TimeoutError, OSError, http.client.HTTPException) as error:
             if not retry_on_network_error:
@@ -2381,10 +2897,34 @@ def execute_with_retry(
             if attempt < max_retries:
                 wait_delay = min(delay, 30.0) if delay > 0 else 0.0
                 jittered = wait_delay * random.uniform(0.85, 1.15) if wait_delay > 0 else 0.0
+                if max_total_retry_seconds > 0:
+                    remaining_budget = max_total_retry_seconds - total_retry_waited
+                    if remaining_budget <= 0:
+                        if on_event is not None:
+                            on_event({
+                                'type': 'retry_failed' if attempt > 0 else 'error_occurred',
+                                'status_code': None,
+                                'error_reason': type(error).__name__,
+                                'error_message': scrub_sensitive_error_text(error),
+                                'is_permanent': False,
+                                'is_rate_limit': False,
+                                'is_network': True,
+                                'attempt': attempt,
+                                'max_retries': max_retries,
+                                'worker_id': worker_id,
+                                'recipient': recipient,
+                                'error': str(error),
+                            })
+                        raise
+                    jittered = min(jittered, remaining_budget)
+                total_retry_waited += jittered
                 if on_event is not None:
                     on_event({
                         'type': 'retry_scheduled',
                         'status_code': None,
+                        'error_reason': type(error).__name__,
+                        'error_domain': None,
+                        'error_message': scrub_sensitive_error_text(error),
                         'is_rate_limit': False,
                         'is_network': True,
                         'attempt': attempt + 1,
@@ -2392,6 +2932,8 @@ def execute_with_retry(
                         'wait_seconds': jittered,
                         'retry_after_seconds': None,
                         'retry_after_wall': None,
+                        'worker_id': worker_id,
+                        'recipient': recipient,
                         'error': str(error),
                     })
                 if jittered > 0:
@@ -2399,13 +2941,199 @@ def execute_with_retry(
                         stop_event.wait(jittered)
                     else:
                         time.sleep(jittered)
+                if on_event is not None and (stop_event is None or not stop_event.is_set()):
+                    on_event({
+                        'type': 'retry_woke',
+                        'attempt': attempt + 1,
+                        'max_retries': max_retries,
+                        'worker_id': worker_id,
+                        'recipient': recipient,
+                    })
                 delay *= backoff_factor
                 last_err = error
                 continue
+            if on_event is not None:
+                on_event({
+                    'type': 'retry_failed' if attempt > 0 else 'error_occurred',
+                    'status_code': None,
+                    'error_reason': type(error).__name__,
+                    'error_message': scrub_sensitive_error_text(error),
+                    'is_permanent': False,
+                    'is_rate_limit': False,
+                    'is_network': True,
+                    'attempt': attempt,
+                    'max_retries': max_retries,
+                    'worker_id': worker_id,
+                    'recipient': recipient,
+                    'error': str(error),
+                })
             raise
 
     if last_err:
         raise last_err
+
+
+def reconcile_uncertain_sends(
+    service: Any,
+    history_map: Dict[str, Dict[str, Any]],
+    logger: Optional[OutreachLogger] = None,
+    directory: Optional[RecruiterDirectory] = None,
+    safely_processed: Optional[Set[str]] = None,
+    resolve_unsent_older_than: float = 120.0,
+    now_ts: Optional[float] = None,
+) -> Tuple[List[str], List[str]]:
+    """Reconcile UNCERTAIN entries in outreach.log against Gmail Sent mail before another send.
+
+    - Matches by RFC Message-ID (`RFC-ID: <...>`) first, then To + Subject + timestamp window.
+    - Updates matched entries to `SENT` in `outreach.log` without duplicates.
+    - Marks absent entries as `FAILED_TO_SUBMIT` only when Sent listing completed fully and record age >= grace window.
+    - Otherwise leaves entries as `UNCERTAIN` so quota stays conservatively reserved.
+    Returns (resolved_sent_recipients, resolved_unsent_recipients).
+    """
+    if service is None or not history_map:
+        return [], []
+
+    ts = now_ts if now_ts is not None else time.time()
+    uncertain_items: List[Dict[str, Any]] = []
+    earliest_ts = ts
+
+    for h in history_map.values():
+        if h.get('last_status') != 'UNCERTAIN':
+            continue
+        entries = h.get('entries') or []
+        latest = entries[-1] if entries else None
+        if not latest:
+            continue
+        dt = parse_log_timestamp(latest.get('timestamp', ''))
+        ev_ts = dt.timestamp() if dt is not None else ts
+        earliest_ts = min(earliest_ts, ev_ts)
+        err_val = str(latest.get('error') or '')
+        m_rfc = re.search(r'RFC-ID:\s*(<[^>]+>)', err_val)
+        uncertain_items.append({
+            'recipient': latest['recipient'].strip(),
+            'email_lower': latest['recipient'].strip().lower(),
+            'subject': (latest.get('subject') or '').strip(),
+            'rfc_message_id': m_rfc.group(1).strip().lower() if m_rfc else '',
+            'ev_ts': ev_ts,
+        })
+
+    if not uncertain_items:
+        return [], []
+
+    after_epoch = max(0, int(earliest_ts) - 120)
+    listed_ids: List[str] = []
+    complete = True
+    page_token: Optional[str] = None
+    svc = get_thread_safe_service(service)
+
+    try:
+        for _ in range(10):
+            kwargs: Dict[str, Any] = {
+                'userId': 'me',
+                'labelIds': ['SENT'],
+                'q': f'after:{after_epoch}',
+                'maxResults': 500,
+            }
+            if page_token:
+                kwargs['pageToken'] = page_token
+            resp = execute_with_retry(
+                lambda kw=kwargs: svc.users().messages().list(**kw).execute(),
+                max_retries=2,
+                initial_delay=0.2,
+            )
+            if not isinstance(resp, dict) or not isinstance(resp.get('messages', []), list):
+                complete = False
+                break
+            for m in resp.get('messages', []):
+                if isinstance(m, dict) and m.get('id'):
+                    listed_ids.append(str(m['id']))
+            page_token = resp.get('nextPageToken')
+            if not page_token:
+                break
+        else:
+            complete = False
+    except Exception:
+        complete = False
+
+    if not complete and not listed_ids:
+        return [], []
+
+    sent_meta: List[Dict[str, Any]] = []
+    for mid in listed_ids:
+        try:
+            msg_obj = execute_with_retry(
+                lambda m_id=mid: svc.users().messages().get(
+                    userId='me',
+                    id=m_id,
+                    format='metadata',
+                    metadataHeaders=['Message-ID', 'To', 'Subject'],
+                ).execute(),
+                max_retries=1,
+                initial_delay=0.2,
+            )
+            if not isinstance(msg_obj, dict):
+                complete = False
+                continue
+            headers = {
+                str(hdr.get('name', '')).strip().lower(): str(hdr.get('value', '')).strip()
+                for hdr in (msg_obj.get('payload') or {}).get('headers') or []
+                if hdr.get('name')
+            }
+            internal_ms = msg_obj.get('internalDate')
+            sent_ts = float(internal_ms) / 1000.0 if internal_ms is not None else ts
+            sent_meta.append({
+                'gmail_id': mid,
+                'rfc_id': headers.get('message-id', '').strip().lower(),
+                'to': headers.get('to', '').strip().lower(),
+                'subject': headers.get('subject', '').strip(),
+                'sent_ts': sent_ts,
+            })
+        except Exception:
+            complete = False
+
+    resolved_sent: List[str] = []
+    resolved_unsent: List[str] = []
+
+    for item in uncertain_items:
+        matched_gid: Optional[str] = None
+        if item['rfc_message_id']:
+            for sm in sent_meta:
+                if sm['rfc_id'] and sm['rfc_id'] == item['rfc_message_id']:
+                    matched_gid = sm['gmail_id']
+                    break
+        if matched_gid is None:
+            for sm in sent_meta:
+                if (
+                    item['email_lower'] in sm['to']
+                    and (not item['subject'] or item['subject'] == sm['subject'])
+                    and sm['sent_ts'] >= item['ev_ts'] - 60.0
+                ):
+                    matched_gid = sm['gmail_id']
+                    break
+
+        if matched_gid is not None:
+            if logger:
+                logger.update_email_record(
+                    item['recipient'],
+                    'SENT',
+                    error='None',
+                    message_id=matched_gid,
+                )
+            if directory:
+                directory.add_email(item['recipient'])
+            if safely_processed is not None:
+                safely_processed.add(item['email_lower'])
+            resolved_sent.append(item['recipient'])
+        elif complete and (ts - item['ev_ts']) >= resolve_unsent_older_than:
+            if logger:
+                logger.update_email_record(
+                    item['recipient'],
+                    'FAILED_TO_SUBMIT',
+                    error='Confirmed absent in Gmail Sent mail after reconciliation',
+                )
+            resolved_unsent.append(item['recipient'])
+
+    return resolved_sent, resolved_unsent
 
 
 TEMPORARY_BOUNCE_PATTERNS = [
@@ -2603,11 +3331,14 @@ def process_recipients_concurrently(
     api_call_delay: Optional[float] = None,
     config: Optional[Config] = None,
     safely_processed_set: Optional[Set[str]] = None,
-    quota_manager: Optional[QuotaManager] = None
+    quota_manager: Optional[QuotaManager] = None,
+    error_logger: Optional[RetryErrorLogger] = None,
+    max_sends_per_minute: Optional[float] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Process recipients across concurrent workers independently.
     Enforces atomic Gmail Sending Security Engine reservations before each API request,
-    non-blocking RateLimiter pacing, batched Excel/buffered logging, and live dashboard updates.
+    non-blocking RateLimiter pacing, batched Excel/buffered logging, dedicated error/retry
+    logging, and live dashboard updates.
     Returns (all_records, submitted_records).
     """
     cfg = config or get_config()
@@ -2620,6 +3351,11 @@ def process_recipients_concurrently(
     logging_active = cfg.logging_enabled and logger is not None
     excel_active = cfg.excel_directory_enabled and directory is not None
 
+    active_error_logger = error_logger
+    if active_error_logger is None and logging_active and logger is not None:
+        derived_dir = os.path.dirname(logger.log_path) or 'logs'
+        active_error_logger = RetryErrorLogger(os.path.join(derived_dir, 'errors.log'))
+
     active_quota_manager = quota_manager
     all_records: List[Dict[str, Any]] = []
     submitted_records: List[Dict[str, Any]] = []
@@ -2628,9 +3364,51 @@ def process_recipients_concurrently(
     seen_in_run: Set[str] = set()
 
     records_lock = threading.Lock()
+
+    def handle_cooldown_event(cd_ev: Dict[str, Any]) -> None:
+        if active_error_logger is None:
+            return
+        cd_type = cd_ev.get('type')
+        if cd_type == 'COOLDOWN_STARTED':
+            active_error_logger.log_event(
+                event_type='COOLDOWN_STARTED',
+                worker_id=cd_ev.get('worker_id') or 'SHARED',
+                recipient=cd_ev.get('recipient') or '-',
+                status_code=cd_ev.get('status_code'),
+                error_reason=cd_ev.get('error_reason') or 'rate_limit',
+                delay_seconds=cd_ev.get('delay_seconds'),
+                retryable=True,
+                category='COOLDOWN',
+                outcome='COOLDOWN_ACTIVE',
+            )
+        elif cd_type == 'COOLDOWN_ENDED':
+            active_error_logger.log_event(
+                event_type='COOLDOWN_ENDED',
+                worker_id=cd_ev.get('worker_id') or 'SHARED',
+                recipient=cd_ev.get('recipient') or '-',
+                delay_seconds=cd_ev.get('duration_seconds'),
+                category='COOLDOWN',
+                outcome='COOLDOWN_CLEARED',
+            )
+
+    if max_sends_per_minute is not None:
+        effective_max_sends_per_min: Optional[float] = float(max_sends_per_minute)
+        limiter_delay = delay if api_call_delay is not None or getattr(cfg, '_has_explicit_request_delay', False) else 0.0
+    elif api_call_delay is not None and api_call_delay <= 0.0:
+        effective_max_sends_per_min = None
+        limiter_delay = 0.0
+    elif delay <= 0.0 and not getattr(cfg, '_has_explicit_max_sends_per_minute', False):
+        effective_max_sends_per_min = None
+        limiter_delay = 0.0
+    else:
+        effective_max_sends_per_min = cfg.gmail_max_sends_per_minute
+        limiter_delay = delay if getattr(cfg, '_has_explicit_request_delay', False) or api_call_delay is not None else 0.0
+
     rate_limiter = RateLimiter(
-        request_delay=delay,
+        request_delay=limiter_delay,
         num_workers=workers_count,
+        max_sends_per_minute=effective_max_sends_per_min,
+        on_cooldown_event=handle_cooldown_event,
     )
     pause_event = threading.Event()
     restriction_event = threading.Event()
@@ -2753,13 +3531,21 @@ def process_recipients_concurrently(
                 return rec
 
             rfc_message_id = f"<{uuid.uuid4().hex}@recruiter-outreach.local>"
+            worker_label = f"W{slot}"
+            worker_owner = f"worker_{slot}_{lower_email}"
+            last_retry_meta: Dict[str, Any] = {}
 
             # 3. Atomic Security Check & Slot Reservation immediately before Gmail API submission
             if active_quota_manager is not None:
+                if pause_event.is_set():
+                    if dashboard:
+                        dashboard.update_worker(slot, state='IDLE', recipient='-')
+                    return None
                 decision = active_quota_manager.request_send_slot(
                     recipient=norm_email,
                     subject=subject,
                     rfc_message_id=rfc_message_id,
+                    owner_token=worker_owner,
                 )
                 if dashboard:
                     dashboard.set_quota_status(decision.status)
@@ -2778,15 +3564,49 @@ def process_recipients_concurrently(
             def handle_retry_event(ev: Dict[str, Any]) -> None:
                 ev_type = ev.get('type')
                 if ev_type == 'long_restriction':
-                    pause_event.set()
-                    restriction_event.set()
                     until_dt = ev.get('retry_after_dt')
                     sc = ev.get('status_code') or 429
+                    if active_error_logger is not None:
+                        cat_label = 'DAILY_RESTRICTION' if ev.get('is_daily_limit') else 'LONG_RESTRICTION'
+                        if (ev.get('attempt') or 0) > 0:
+                            active_error_logger.log_event(
+                                event_type='RETRY_FAILED',
+                                worker_id=worker_label,
+                                recipient=norm_email,
+                                status_code=sc,
+                                error_reason=ev.get('error_reason'),
+                                error_message=ev.get('error_message') or ev.get('error'),
+                                error_domain=ev.get('error_domain'),
+                                attempt=ev.get('attempt'),
+                                max_retries=ev.get('max_retries', retries),
+                                retry_after=ev.get('retry_after_display'),
+                                retryable=False,
+                                category=cat_label,
+                                outcome='RESTRICTION_PAUSED',
+                            )
+                        else:
+                            active_error_logger.log_event(
+                                event_type='ERROR',
+                                worker_id=worker_label,
+                                recipient=norm_email,
+                                status_code=sc,
+                                error_reason=ev.get('error_reason'),
+                                error_message=ev.get('error_message') or ev.get('error'),
+                                error_domain=ev.get('error_domain'),
+                                attempt=ev.get('attempt'),
+                                max_retries=ev.get('max_retries', retries),
+                                retry_after=ev.get('retry_after_display'),
+                                retryable=False,
+                                category=cat_label,
+                                outcome='RESTRICTION_PAUSED',
+                            )
                     if active_quota_manager is not None:
                         active_quota_manager.record_rate_limit_restriction(
                             until_dt=until_dt,
                             reason=f"Gmail HTTP {sc} sending restriction",
                         )
+                    pause_event.set()
+                    restriction_event.set()
                     if dashboard:
                         qs = active_quota_manager.get_status() if active_quota_manager else None
                         dashboard.set_security_paused(
@@ -2796,46 +3616,128 @@ def process_recipients_concurrently(
                         )
                     return
 
-                if ev_type == 'retry_scheduled' and dashboard:
+                if ev_type == 'retry_scheduled':
                     sc = ev.get('status_code')
                     wait_s = float(ev.get('wait_seconds') or 0.0)
                     ra_wall = ev.get('retry_after_wall')
-                    r_mono = time.monotonic() + wait_s if wait_s > 0 else None
-                    attempt_num = ev.get('attempt', 1)
-                    max_r = ev.get('max_retries', retries)
-                    wait_label = f"{max(1, math.ceil(wait_s))}s" if wait_s > 0 else "0s"
+                    last_retry_meta['status_code'] = sc
+                    last_retry_meta['error_reason'] = ev.get('error_reason')
+                    last_retry_meta['error_domain'] = ev.get('error_domain')
+                    last_retry_meta['error_message'] = ev.get('error_message')
 
-                    if sc == 429:
-                        detail = "HTTP 429"
-                        cat = "HTTP 429 Rate Limit"
-                        expl = "Temporary Gmail rate limit; waiting before retry"
-                        ev_msg = f"Gmail rate limit (HTTP 429) — retry {attempt_num}/{max_r} in {wait_label}"
-                        ev_key = "http_429_retry"
-                    elif sc == 403:
-                        detail = "HTTP 403"
-                        cat = "HTTP 403 Quota Limit"
-                        expl = "Temporary Gmail quota limit; retrying with backoff"
-                        ev_msg = f"Gmail quota limit (HTTP 403) — retry {attempt_num}/{max_r} in {wait_label}"
-                        ev_key = "http_403_retry"
-                    else:
-                        detail = f"HTTP {sc}" if sc else "Retry"
-                        cat = f"HTTP {sc} Server Error" if sc else "Temporary Error"
-                        expl = "Temporary Gmail server error; retrying"
-                        ev_msg = f"Temporary server error (HTTP {sc}) — retry {attempt_num}/{max_r} in {wait_label}"
-                        ev_key = f"http_{sc}_retry"
+                    if active_error_logger is not None:
+                        cat_label = (
+                            'TEMPORARY_RATE_LIMIT'
+                            if ev.get('is_rate_limit')
+                            else ('NETWORK_ERROR' if ev.get('is_network') else 'SERVER_ERROR')
+                        )
+                        active_error_logger.log_event(
+                            event_type='RETRY_SCHEDULED',
+                            worker_id=worker_label,
+                            recipient=norm_email,
+                            status_code=sc,
+                            error_reason=ev.get('error_reason'),
+                            error_message=ev.get('error_message') or ev.get('error'),
+                            error_domain=ev.get('error_domain'),
+                            attempt=ev.get('attempt', 1),
+                            max_retries=ev.get('max_retries', retries),
+                            delay_seconds=wait_s,
+                            retry_after=ev.get('retry_after_display'),
+                            retryable=True,
+                            category=cat_label,
+                            outcome='RETRYING',
+                        )
 
-                    dashboard.update_worker(slot, state='RETRY_WAIT', recipient=norm_email, detail=detail, retry_until=r_mono)
-                    dashboard.report_alert(
-                        category=cat,
-                        explanation=expl,
-                        flow_status='PAUSED' if wait_s >= 2.0 else 'ACTIVE',
-                        retry_until_monotonic=r_mono,
-                        retry_after_wall=ra_wall,
-                        event_message=ev_msg,
-                        event_key=ev_key
-                    )
-                elif ev_type == 'retry_succeeded' and dashboard:
-                    dashboard.update_worker(slot, state='SENDING', recipient=norm_email)
+                    if dashboard:
+                        r_mono = time.monotonic() + wait_s if wait_s > 0 else None
+                        attempt_num = ev.get('attempt', 1)
+                        max_r = ev.get('max_retries', retries)
+                        wait_label = f"{max(1, math.ceil(wait_s))}s" if wait_s > 0 else "0s"
+
+                        if sc == 429:
+                            detail = "HTTP 429"
+                            cat = "HTTP 429 Rate Limit"
+                            expl = "Temporary Gmail rate limit; waiting before retry"
+                            ev_msg = f"Gmail rate limit (HTTP 429) — retry {attempt_num}/{max_r} in {wait_label}"
+                            ev_key = "http_429_retry"
+                        elif sc == 403:
+                            detail = "HTTP 403"
+                            cat = "HTTP 403 Quota Limit"
+                            expl = "Temporary Gmail quota limit; retrying with backoff"
+                            ev_msg = f"Gmail quota limit (HTTP 403) — retry {attempt_num}/{max_r} in {wait_label}"
+                            ev_key = "http_403_retry"
+                        else:
+                            detail = f"HTTP {sc}" if sc else "Retry"
+                            cat = f"HTTP {sc} Server Error" if sc else "Temporary Error"
+                            expl = "Temporary Gmail server error; retrying"
+                            ev_msg = f"Temporary server error (HTTP {sc}) — retry {attempt_num}/{max_r} in {wait_label}"
+                            ev_key = f"http_{sc}_retry"
+
+                        dashboard.update_worker(slot, state='RETRY_WAIT', recipient=norm_email, detail=detail, retry_until=r_mono)
+                        dashboard.report_alert(
+                            category=cat,
+                            explanation=expl,
+                            flow_status='PAUSED' if wait_s >= 2.0 else 'ACTIVE',
+                            retry_until_monotonic=r_mono,
+                            retry_after_wall=ra_wall,
+                            event_message=ev_msg,
+                            event_key=ev_key
+                        )
+                elif ev_type == 'retry_woke':
+                    if dashboard:
+                        dashboard.update_worker(slot, state='SENDING', recipient=norm_email)
+                elif ev_type == 'retry_started':
+                    if active_error_logger is not None:
+                        active_error_logger.log_event(
+                            event_type='RETRY_STARTED',
+                            worker_id=worker_label,
+                            recipient=norm_email,
+                            status_code=last_retry_meta.get('status_code'),
+                            error_reason=last_retry_meta.get('error_reason'),
+                            error_domain=last_retry_meta.get('error_domain'),
+                            attempt=ev.get('attempt', 1),
+                            max_retries=ev.get('max_retries', retries),
+                            retryable=True,
+                            outcome='RETRYING',
+                        )
+                elif ev_type == 'retry_succeeded':
+                    if active_error_logger is not None:
+                        active_error_logger.log_event(
+                            event_type='RETRY_SUCCEEDED',
+                            worker_id=worker_label,
+                            recipient=norm_email,
+                            status_code=last_retry_meta.get('status_code'),
+                            error_reason=last_retry_meta.get('error_reason'),
+                            error_domain=last_retry_meta.get('error_domain'),
+                            attempt=ev.get('attempt', 1),
+                            max_retries=ev.get('max_retries', retries),
+                            retryable=True,
+                            outcome='SENT_AFTER_RETRY',
+                        )
+                    if dashboard:
+                        dashboard.update_worker(slot, state='SENDING', recipient=norm_email)
+                elif ev_type in ('retry_failed', 'error_occurred'):
+                    if active_error_logger is not None:
+                        cat_label = (
+                            'PERMANENT_ERROR'
+                            if ev.get('is_permanent')
+                            else ('TEMPORARY_RATE_LIMIT' if ev.get('is_rate_limit') else ('NETWORK_ERROR' if ev.get('is_network') else 'ERROR'))
+                        )
+                        active_error_logger.log_event(
+                            event_type='RETRY_FAILED' if ev_type == 'retry_failed' else 'ERROR',
+                            worker_id=worker_label,
+                            recipient=norm_email,
+                            status_code=ev.get('status_code'),
+                            error_reason=ev.get('error_reason'),
+                            error_message=ev.get('error_message') or ev.get('error'),
+                            error_domain=ev.get('error_domain'),
+                            attempt=ev.get('attempt'),
+                            max_retries=ev.get('max_retries', retries),
+                            retry_after=ev.get('retry_after_display'),
+                            retryable=False,
+                            category=cat_label,
+                            outcome='FAILED_TO_SUBMIT',
+                        )
 
             try:
                 message_body = create_message(
@@ -2861,13 +3763,19 @@ def process_recipients_concurrently(
                     on_event=handle_retry_event,
                     stop_event=restriction_event,
                     retry_on_network_error=False,
+                    worker_id=worker_label,
+                    recipient=norm_email,
                 )
                 msg_id = resp.get('id', 'N/A')
                 rec['message_id'] = msg_id
                 rec['status'] = 'SENT'
 
                 if active_quota_manager is not None:
-                    active_quota_manager.finalize_accepted(reservation_id, gmail_message_id=msg_id)
+                    active_quota_manager.finalize_accepted(
+                        reservation_id,
+                        gmail_message_id=msg_id,
+                        owner_token=worker_owner,
+                    )
                     reservation_id = None
 
                 # Add to public Excel directory if enabled
@@ -2897,7 +3805,11 @@ def process_recipients_concurrently(
 
             except InterruptedError:
                 if active_quota_manager is not None and reservation_id is not None:
-                    active_quota_manager.release_slot(reservation_id, reason="Paused before send")
+                    active_quota_manager.release_slot(
+                        reservation_id,
+                        reason="Paused before send",
+                        owner_token=worker_owner,
+                    )
                     reservation_id = None
                 if dashboard:
                     if active_quota_manager is not None:
@@ -2906,13 +3818,29 @@ def process_recipients_concurrently(
                 return None
 
             except UncertainSendError as error:
-                err_text = str(error)
+                err_text = scrub_sensitive_error_text(f"{error} (RFC-ID: {rfc_message_id})")
                 rec['status'] = 'UNCERTAIN'
                 rec['submitted_time'] = 'N/A'
                 rec['error'] = err_text
 
+                if active_error_logger is not None:
+                    active_error_logger.log_event(
+                        event_type='ERROR',
+                        worker_id=worker_label,
+                        recipient=norm_email,
+                        error_reason='UncertainSendError',
+                        error_message=err_text,
+                        retryable=False,
+                        category='UNCERTAIN',
+                        outcome='UNCERTAIN',
+                    )
+
                 if active_quota_manager is not None and reservation_id is not None:
-                    active_quota_manager.finalize_uncertain(reservation_id, error_detail=err_text)
+                    active_quota_manager.finalize_uncertain(
+                        reservation_id,
+                        error_detail=err_text,
+                        owner_token=worker_owner,
+                    )
                     reservation_id = None
 
                 if logging_active:
@@ -2941,21 +3869,26 @@ def process_recipients_concurrently(
                 return rec
 
             except KnownRestrictionError as error:
-                err_text = str(error)
+                err_text = scrub_sensitive_error_text(error)
                 rec['status'] = 'FAILED_TO_SUBMIT'
                 rec['submitted_time'] = 'N/A'
                 rec['error'] = err_text
 
-                pause_event.set()
-                restriction_event.set()
                 if active_quota_manager is not None:
                     if reservation_id is not None:
-                        active_quota_manager.finalize_failed(reservation_id, permanent=False, error_detail=err_text)
+                        active_quota_manager.finalize_failed(
+                            reservation_id,
+                            permanent=False,
+                            error_detail=err_text,
+                            owner_token=worker_owner,
+                        )
                         reservation_id = None
                     active_quota_manager.record_rate_limit_restriction(
                         until_dt=error.retry_after_dt,
                         reason=err_text,
                     )
+                pause_event.set()
+                restriction_event.set()
 
                 if logging_active:
                     logger.log_email_record(rec, force_flush=True)
@@ -2979,19 +3912,17 @@ def process_recipients_concurrently(
                 return rec
 
             except HttpError as error:
-                status_code = getattr(getattr(error, 'resp', None), 'status', None)
-                err_text = f"HTTP {status_code}: {error.reason}"
-                err_lower = str(error).lower()
-                is_quota_err = status_code == 429 or (
-                    status_code == 403 and ('quota' in err_lower or 'rate' in err_lower or 'limit' in err_lower)
-                )
-                is_permanent = status_code in (400, 401, 404) or (status_code == 403 and not is_quota_err)
+                cls_info = classify_gmail_http_error(error)
+                status_code = cls_info['status_code']
+                err_text = scrub_sensitive_error_text(f"HTTP {status_code}: {error.reason}")
+                is_permanent = cls_info['is_permanent']
 
                 if active_quota_manager is not None and reservation_id is not None:
                     active_quota_manager.finalize_failed(
                         reservation_id,
                         permanent=is_permanent,
                         error_detail=err_text,
+                        owner_token=worker_owner,
                     )
                     reservation_id = None
 
@@ -3027,17 +3958,29 @@ def process_recipients_concurrently(
                 return rec
 
             except Exception as error:
+                if active_error_logger is not None:
+                    active_error_logger.log_event(
+                        event_type='ERROR',
+                        worker_id=worker_label,
+                        recipient=norm_email,
+                        error_reason=type(error).__name__,
+                        error_message=str(error),
+                        retryable=False,
+                        category='UNEXPECTED_ERROR',
+                        outcome='FAILED_TO_SUBMIT',
+                    )
                 if active_quota_manager is not None and reservation_id is not None:
                     active_quota_manager.finalize_failed(
                         reservation_id,
                         permanent=False,
                         error_detail=str(error),
+                        owner_token=worker_owner,
                     )
                     reservation_id = None
 
                 rec['status'] = 'FAILED_TO_SUBMIT'
                 rec['submitted_time'] = 'N/A'
-                rec['error'] = str(error)
+                rec['error'] = scrub_sensitive_error_text(error)
 
                 if logging_active:
                     logger.log_email_record(rec, force_flush=True)
@@ -3061,7 +4004,11 @@ def process_recipients_concurrently(
         finally:
             if active_quota_manager is not None and reservation_id is not None:
                 try:
-                    active_quota_manager.release_slot(reservation_id, reason="Released on worker exit")
+                    active_quota_manager.release_slot(
+                        reservation_id,
+                        reason="Released on worker exit",
+                        owner_token=worker_owner,
+                    )
                 except Exception:
                     pass
             worker_slots.put(slot)
@@ -3086,6 +4033,7 @@ def process_recipients_concurrently(
                 for f in futures:
                     f.result()
     finally:
+        rate_limiter.flush_expired_cooldown()
         if heartbeat_thread is not None:
             heartbeat_stop.set()
             heartbeat_thread.join(timeout=1.0)
@@ -3113,6 +4061,7 @@ def main():
         return
 
     logger = OutreachLogger(config.log_file) if config.logging_enabled else None
+    error_logger = RetryErrorLogger(config.error_log_file) if config.logging_enabled else None
     directory = RecruiterDirectory(config.excel_directory_file) if config.excel_directory_enabled else None
 
     # Compact startup header (only printed standalone when dashboard is disabled)
@@ -3235,6 +4184,26 @@ def main():
             print(f"Authentication failed: {e}")
             return
 
+    # 4a. Reconcile any previously UNCERTAIN records against Gmail Sent mail before quota initialization
+    if uncertain_hold_records and service is not None and logger is not None and not config.dry_run:
+        res_sent, res_unsent = reconcile_uncertain_sends(
+            service=service,
+            history_map=history_map,
+            logger=logger,
+            directory=directory,
+            safely_processed=safely_processed,
+        )
+        resolved_sent_lower = {r.lower() for r in res_sent}
+        resolved_unsent_lower = {r.lower() for r in res_unsent}
+        if resolved_sent_lower or resolved_unsent_lower:
+            uncertain_hold_records = [
+                u for u in uncertain_hold_records
+                if u['recipient'].lower() not in (resolved_sent_lower | resolved_unsent_lower)
+            ]
+        for r_unsent in res_unsent:
+            if r_unsent.lower() not in {e.lower() for e in eligible_recipients}:
+                eligible_recipients.append(r_unsent)
+
     # 4b. Initialize Gmail Sending Security Engine (rolling 24h quota from outreach.log)
     quota_manager: Optional[QuotaManager] = None
     quota_status: Optional[QuotaStatus] = None
@@ -3293,6 +4262,7 @@ def main():
                 config=config,
                 safely_processed_set=safely_processed,
                 quota_manager=quota_manager,
+                error_logger=error_logger,
             )
             all_records.extend(worker_all)
             submitted_records.extend(worker_sub)

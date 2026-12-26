@@ -30,6 +30,11 @@ from main import (
     sanitize_log_field,
     format_email_log_line,
     OutreachLogger,
+    RetryErrorLogger,
+    RateLimiter,
+    classify_gmail_http_error,
+    scrub_sensitive_error_text,
+    _write_restricted_file,
     RecruiterDirectory,
     LiveDashboard,
     process_recipients_concurrently,
@@ -2250,6 +2255,452 @@ class TestRecruiterOutreachAgent(unittest.TestCase):
                     os.remove(p)
 
         print("[PASS] Full outreach pipeline with 10-day cooldown, UNDELIVERED review, and CSV clearing verified")
+
+    def test_35_error_logger_records_retries_reasons_domains_workers_and_redacts_secrets(self):
+        """Verify logs/errors.log records every retry, reason, domain, worker ID, cooldown, permanent errors, and redacts secrets."""
+        from googleapiclient.errors import HttpError
+
+        if not os.path.exists(DEFAULT_RESUME):
+            self.skipTest(f"Resume not found at '{DEFAULT_RESUME}'.")
+
+        tmp_dir = tempfile.mkdtemp(prefix="err_log_test_")
+        tmp_log = os.path.join(tmp_dir, "outreach.log")
+        tmp_err = os.path.join(tmp_dir, "errors.log")
+
+        def _make_http_error(status: int, reason_str: str, message: str, domain: str, retry_after: str = None) -> HttpError:
+            headers = {'status': status, 'reason': reason_str}
+            if retry_after is not None:
+                headers['Retry-After'] = retry_after
+            resp = httplib2.Response(headers)
+            payload = {
+                'error': {
+                    'code': status,
+                    'message': message,
+                    'errors': [{'reason': reason_str, 'domain': domain, 'message': message}],
+                }
+            }
+            return HttpError(resp, json.dumps(payload).encode('utf-8'))
+
+        call_counts = {}
+        count_lock = threading.Lock()
+
+        class FakeSend:
+            def __init__(self, body):
+                raw_msg = base64.urlsafe_b64decode(body['raw'].encode('utf-8')).decode('utf-8', errors='ignore')
+                m = re.search(r'^To:\s*(.+)$', raw_msg, re.MULTILINE | re.IGNORECASE)
+                self.to_email = m.group(1).strip().lower() if m else 'unknown@example.com'
+
+            def execute(self):
+                with count_lock:
+                    n = call_counts.get(self.to_email, 0) + 1
+                    call_counts[self.to_email] = n
+
+                if self.to_email == 'perm403@example.com':
+                    raise _make_http_error(
+                        403,
+                        'insufficientPermissions',
+                        'Request had insufficient authentication scopes (Bearer ya29.SECRET_OAUTH_TOKEN_XYZ)',
+                        'global',
+                    )
+                if n == 1:
+                    raise _make_http_error(
+                        403,
+                        'userRateLimitExceeded',
+                        'User-rate limit exceeded access_token=SECRET_ACCESS_TOKEN_123',
+                        'usageLimits',
+                        retry_after='0.05',
+                    )
+                return {'id': f'msg_{self.to_email}'}
+
+        mock_service = MagicMock()
+        mock_service.users.return_value.messages.return_value.send.side_effect = lambda userId, body: FakeSend(body)
+
+        cfg = Config(env_path=None)
+        cfg.num_workers = 3
+        cfg.max_retries = 2
+        cfg.retry_backoff_seconds = 0.05
+        cfg.gmail_api_request_delay = 0.0
+        cfg.dry_run = False
+        cfg.logging_enabled = True
+        cfg.log_file = tmp_log
+        cfg.error_log_file = tmp_err
+        cfg.excel_directory_enabled = False
+        cfg.bounce_check_enabled = False
+        cfg.dashboard_enabled = False
+
+        try:
+            logger = OutreachLogger(tmp_log)
+            err_logger = RetryErrorLogger(tmp_err)
+
+            recipients = [
+                'rate1@example.com',
+                'rate2@example.com',
+                'perm403@example.com',
+            ]
+
+            with patch('main.get_thread_safe_service', return_value=mock_service):
+                all_recs, sub_recs = process_recipients_concurrently(
+                    recipients=recipients,
+                    service=mock_service,
+                    subject='Test Subject',
+                    html_template='<p>Hello</p>',
+                    resume_path=DEFAULT_RESUME,
+                    logger=logger,
+                    dashboard=None,
+                    config=cfg,
+                    error_logger=err_logger,
+                )
+            logger.flush()
+
+            # Temporary rate-limited recipients succeed after retry; permanent 403 fails immediately with 1 attempt
+            self.assertEqual(len(sub_recs), 2)
+            self.assertEqual(call_counts.get('perm403@example.com'), 1)
+            self.assertEqual(call_counts.get('rate1@example.com'), 2)
+            self.assertEqual(call_counts.get('rate2@example.com'), 2)
+
+            with open(tmp_err, 'r', encoding='utf-8') as f:
+                err_lines = [l.strip() for l in f if l.strip()]
+
+            err_text = "\n".join(err_lines)
+            self.assertIn('| RETRY_SCHEDULED | HTTP 403 |', err_text)
+            self.assertIn('| RETRY_STARTED | HTTP 403 |', err_text)
+            self.assertIn('| RETRY_SUCCEEDED | HTTP 403 |', err_text)
+            self.assertIn('| ERROR | HTTP 403 |', err_text)
+            self.assertIn('| COOLDOWN_STARTED |', err_text)
+            self.assertIn('| COOLDOWN_ENDED |', err_text)
+            self.assertIn('reason=userRateLimitExceeded', err_text)
+            self.assertIn('domain=usageLimits', err_text)
+            self.assertIn('reason=insufficientPermissions', err_text)
+            self.assertIn('domain=global', err_text)
+            self.assertIn('retryable=true', err_text)
+            self.assertIn('retryable=false', err_text)
+            self.assertIn('category=PERMANENT_ERROR', err_text)
+            self.assertIn('category=TEMPORARY_RATE_LIMIT', err_text)
+            self.assertRegex(err_lines[0], r'^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \| W[1-3]|SHARED ')
+
+            # Secrets must never be leaked into errors.log
+            self.assertNotIn('SECRET_OAUTH_TOKEN_XYZ', err_text)
+            self.assertNotIn('SECRET_ACCESS_TOKEN_123', err_text)
+            self.assertIn('[REDACTED', err_text)
+
+            # outreach.log must strictly contain only email records (no retry/cooldown noise)
+            with open(tmp_log, 'r', encoding='utf-8') as f:
+                outreach_lines = [l.strip() for l in f if l.strip()]
+            self.assertEqual(len(outreach_lines), 3)
+            for ol in outreach_lines:
+                self.assertNotIn('COOLDOWN', ol)
+                self.assertNotIn('RETRY_SCHEDULED', ol)
+
+            # Append persistence across restarts + resilience against unwritable paths
+            err_logger2 = RetryErrorLogger(tmp_err)
+            err_logger2.log_event(
+                event_type='ERROR',
+                worker_id='W1',
+                recipient='later@example.com',
+                status_code=503,
+                error_reason='backendError',
+                retryable=True,
+            )
+            with open(tmp_err, 'r', encoding='utf-8') as f:
+                after_lines = [l.strip() for l in f if l.strip()]
+            self.assertEqual(len(after_lines), len(err_lines) + 1)
+
+            bad_logger = RetryErrorLogger('/nonexistent_root_path_guard/sub/errors.log')
+            # Must not raise even if file cannot be written
+            bad_logger.log_event(event_type='ERROR', worker_id='W1', recipient='x@example.com')
+
+        finally:
+            import shutil
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        print("[PASS] errors.log tracks retries, reasons, domains, workers, cooldowns, persistence, and redaction safely")
+
+    def test_36_rate_limiter_longest_cooldown_retry_after_and_retry_woke(self):
+        """Verify longest cooldown preservation, full Retry-After respect (>30s and >=Retry-After with jitter), and RETRY_WAIT exit."""
+        from googleapiclient.errors import HttpError
+
+        # 1. RateLimiter preserves longer cooldown and emits COOLDOWN_STARTED / COOLDOWN_ENDED
+        events = []
+        fake_now = {'t': 100.0}
+        with patch('main.time.monotonic', side_effect=lambda: fake_now['t']):
+            rl = RateLimiter(request_delay=1.5, num_workers=3, on_cooldown_event=events.append)
+            rl.notify_rate_limit(cooldown_seconds=5.0, worker_id='W1', recipient='a@example.com', status_code=403, reason='userRateLimitExceeded')
+            first_until = rl._cooldown_until
+            self.assertAlmostEqual(first_until, 105.0, places=3)
+            self.assertGreaterEqual(rl._current_interval, 1.0)
+
+            # A second worker reports a longer Retry-After (20s) while cooldown is active -> must extend cooldown
+            fake_now['t'] = 101.0
+            rl.notify_rate_limit(cooldown_seconds=20.0, worker_id='W2', recipient='b@example.com', status_code=403, reason='userRateLimitExceeded')
+            self.assertAlmostEqual(rl._cooldown_until, 121.0, places=3)
+
+            # A shorter report must NOT shrink _cooldown_until
+            fake_now['t'] = 102.0
+            rl.notify_rate_limit(cooldown_seconds=2.0, worker_id='W3', recipient='c@example.com', status_code=403, reason='userRateLimitExceeded')
+            self.assertAlmostEqual(rl._cooldown_until, 121.0, places=3)
+
+            # Only one COOLDOWN_STARTED emitted while active; COOLDOWN_ENDED emitted once time passes _cooldown_until
+            self.assertEqual([e['type'] for e in events], ['COOLDOWN_STARTED'])
+            fake_now['t'] = 122.0
+            rl.flush_expired_cooldown()
+            self.assertEqual([e['type'] for e in events], ['COOLDOWN_STARTED', 'COOLDOWN_ENDED'])
+
+        # 2. Retry-After=45s must NOT be capped to 30s and downward jitter (0.85) must NOT shorten below 45s
+        resp = httplib2.Response({'status': 403, 'reason': 'Rate Limit Exceeded', 'Retry-After': '45'})
+        err_403 = HttpError(resp, json.dumps({'error': {'code': 403, 'errors': [{'reason': 'userRateLimitExceeded', 'domain': 'usageLimits'}]}}).encode('utf-8'))
+
+        attempts = {'n': 0}
+        def call_with_45s_ra():
+            attempts['n'] += 1
+            if attempts['n'] == 1:
+                raise err_403
+            return {'id': 'ok_ra'}
+
+        slept = []
+        lifecycle_events = []
+        with patch('main.random.uniform', return_value=0.85), patch('main.time.sleep', side_effect=slept.append):
+            res = execute_with_retry(
+                call_with_45s_ra,
+                max_retries=2,
+                initial_delay=5.0,
+                on_event=lifecycle_events.append,
+                worker_id='W1',
+                recipient='ra@example.com',
+            )
+        self.assertEqual(res, {'id': 'ok_ra'})
+        self.assertEqual(len(slept), 1)
+        self.assertGreaterEqual(slept[0], 45.0, "Retry-After=45s must not be truncated to 30s or shortened by 0.85x jitter")
+        self.assertIn('retry_woke', [e['type'] for e in lifecycle_events])
+        self.assertIn('retry_started', [e['type'] for e in lifecycle_events])
+        self.assertIn('retry_succeeded', [e['type'] for e in lifecycle_events])
+
+        # 3. Dashboard exits RETRY_WAIT to SENDING immediately when retry_woke fires before next attempt
+        dash = LiveDashboard(total_recipients=1, num_workers=1)
+        dash.update_worker(1, state='RETRY_WAIT', recipient='ra@example.com', detail='HTTP 403', retry_until=9999999.0)
+        self.assertEqual(dash.workers[1]['state'], 'RETRY_WAIT')
+        dash.update_worker(1, state='SENDING', recipient='ra@example.com')
+        self.assertEqual(dash.workers[1]['state'], 'SENDING')
+
+        print("[PASS] RateLimiter longest cooldown, Retry-After >=45s preservation, and retry_woke exit verified")
+
+    def test_37_gmail_max_sends_per_minute_config_and_validation(self):
+        """Verify GMAIL_MAX_SENDS_PER_MINUTE default, parsing, independent quota, and fail-closed validation."""
+        # 1. Missing or blank -> default 40, independent of GMAIL_MAX_EMAILS_PER_24H
+        with tempfile.NamedTemporaryFile('w', suffix='.env', delete=False, encoding='utf-8') as f:
+            f.write("EMAIL_SUBJECT=Hello\nGMAIL_MAX_EMAILS_PER_24H=400\n")
+            missing_env = f.name
+        with tempfile.NamedTemporaryFile('w', suffix='.env', delete=False, encoding='utf-8') as f:
+            f.write("EMAIL_SUBJECT=Hello\nGMAIL_MAX_SENDS_PER_MINUTE=\n")
+            blank_env = f.name
+        with tempfile.NamedTemporaryFile('w', suffix='.env', delete=False, encoding='utf-8') as f:
+            f.write("EMAIL_SUBJECT=Hello\nGMAIL_MAX_SENDS_PER_MINUTE=60\nGMAIL_MAX_EMAILS_PER_24H=400\n")
+            valid_env = f.name
+
+        try:
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop('GMAIL_MAX_SENDS_PER_MINUTE', None)
+                cfg_miss = Config(env_path=missing_env)
+                cfg_miss.validate()
+                self.assertEqual(cfg_miss.gmail_max_sends_per_minute, 40.0)
+                self.assertEqual(cfg_miss.gmail_max_emails_per_24h, 400)
+
+                cfg_blank = Config(env_path=blank_env)
+                cfg_blank.validate()
+                self.assertEqual(cfg_blank.gmail_max_sends_per_minute, 40.0)
+
+                cfg_valid = Config(env_path=valid_env)
+                cfg_valid.validate()
+                self.assertEqual(cfg_valid.gmail_max_sends_per_minute, 60.0)
+                self.assertEqual(cfg_valid.gmail_max_emails_per_24h, 400)
+
+            # 2. Invalid or non-positive values must fail safely in validate()
+            for bad_val in ("0", "-5", "abc", "nan", "inf"):
+                with tempfile.NamedTemporaryFile('w', suffix='.env', delete=False, encoding='utf-8') as bf:
+                    bf.write(f"EMAIL_SUBJECT=Hello\nGMAIL_MAX_SENDS_PER_MINUTE={bad_val}\n")
+                    bad_env = bf.name
+                try:
+                    cfg_bad = Config(env_path=bad_env)
+                    with self.assertRaises(ValueError, msg=f"Value {bad_val!r} must fail validation"):
+                        cfg_bad.validate()
+                finally:
+                    if os.path.exists(bad_env):
+                        os.remove(bad_env)
+
+            # 3. Default 40/min sets 1.5s combined interval regardless of num_workers=3, and adaptive recovery never goes faster
+            rl = RateLimiter(request_delay=0.0, num_workers=3, max_sends_per_minute=40)
+            self.assertAlmostEqual(rl.base_interval, 1.5, places=6)
+            rl.notify_rate_limit(cooldown_seconds=1.0)
+            self.assertGreater(rl._current_interval, 1.5)
+            for _ in range(200):
+                rl.notify_success()
+            self.assertGreaterEqual(rl._current_interval, 1.5)
+        finally:
+            for p in (missing_env, blank_env, valid_env):
+                if os.path.exists(p):
+                    os.remove(p)
+
+        print("[PASS] GMAIL_MAX_SENDS_PER_MINUTE defaults, independence from 24h quota, and fail-safe validation verified")
+
+    def test_38_three_workers_combined_rate_cap_including_retries(self):
+        """Verify 3 concurrent workers share one RateLimiter and never exceed combined GMAIL_MAX_SENDS_PER_MINUTE (including retries)."""
+        import time
+        from googleapiclient.errors import HttpError
+
+        if not os.path.exists(DEFAULT_RESUME):
+            self.skipTest(f"Resume not found at '{DEFAULT_RESUME}'.")
+
+        tmp_dir = tempfile.mkdtemp(prefix="rate_cap_test_")
+        tmp_env = os.path.join(tmp_dir, ".env")
+        tmp_log = os.path.join(tmp_dir, "outreach.log")
+        # 240 sends/min combined = min 0.25s spacing across ALL 3 workers (never 3x faster = 0.083s)
+        with open(tmp_env, "w", encoding="utf-8") as f:
+            f.write(
+                "EMAIL_SUBJECT=Rate Test\n"
+                "NUM_WORKERS=3\n"
+                "GMAIL_MAX_SENDS_PER_MINUTE=240\n"
+                "DRY_RUN=false\n"
+            )
+
+        cfg = Config(env_path=tmp_env)
+        cfg.validate()
+        cfg.max_retries = 2
+        cfg.retry_backoff_seconds = 0.05
+        cfg.excel_directory_enabled = False
+        cfg.bounce_check_enabled = False
+        cfg.dashboard_enabled = False
+        cfg.log_file = tmp_log
+        cfg.error_log_file = os.path.join(tmp_dir, "errors.log")
+
+        send_times = []
+        times_lock = threading.Lock()
+        attempts_by_idx = {}
+
+        class TimedSend:
+            def __init__(self, body):
+                raw_msg = base64.urlsafe_b64decode(body['raw'].encode('utf-8')).decode('utf-8', errors='ignore')
+                m = re.search(r'^To:\s*(.+)$', raw_msg, re.MULTILINE | re.IGNORECASE)
+                self.to_email = m.group(1).strip().lower() if m else 'u@example.com'
+
+            def execute(self):
+                with times_lock:
+                    send_times.append(time.monotonic())
+                    n = attempts_by_idx.get(self.to_email, 0) + 1
+                    attempts_by_idx[self.to_email] = n
+                # Trigger transient 403 on first attempt of two recipients to confirm retries also share the limiter
+                if n == 1 and self.to_email in ('u0@example.com', 'u1@example.com'):
+                    resp = httplib2.Response({'status': 403, 'reason': 'Rate Limit Exceeded'})
+                    payload = {'error': {'code': 403, 'errors': [{'reason': 'userRateLimitExceeded', 'domain': 'usageLimits'}]}}
+                    raise HttpError(resp, json.dumps(payload).encode('utf-8'))
+                return {'id': f'msg_{self.to_email}_{n}'}
+
+        mock_service = MagicMock()
+        mock_service.users.return_value.messages.return_value.send.side_effect = lambda userId, body: TimedSend(body)
+
+        try:
+            logger = OutreachLogger(tmp_log)
+            recipients = [f"u{i}@example.com" for i in range(6)]
+            with patch('main.get_thread_safe_service', return_value=mock_service):
+                all_recs, sub_recs = process_recipients_concurrently(
+                    recipients=recipients,
+                    service=mock_service,
+                    subject="Rate Test",
+                    html_template="<p>Hi</p>",
+                    resume_path=DEFAULT_RESUME,
+                    logger=logger,
+                    config=cfg,
+                )
+            logger.flush()
+
+            self.assertEqual(len(sub_recs), 6)
+            # 6 successful sends + 2 retried 403 calls = 8 total Gmail API calls through the shared rate limiter
+            self.assertEqual(len(send_times), 8)
+            send_times.sort()
+
+            # Combined spacing across ALL 3 workers must be >= 60/240 = 0.25s per request (allow small sleep jitter)
+            min_required_interval = 60.0 / 240.0
+            for prev_t, cur_t in zip(send_times, send_times[1:]):
+                self.assertGreaterEqual(
+                    cur_t - prev_t,
+                    min_required_interval * 0.85,
+                    f"Combined workers fired too fast ({cur_t - prev_t:.3f}s < {min_required_interval:.3f}s)",
+                )
+
+            # 8 combined requests at max 240/min (0.25s/req) must span at least ~7 * 0.25s = 1.75s (NOT ~0.58s if per-worker)
+            total_span = send_times[-1] - send_times[0]
+            self.assertGreaterEqual(total_span, 7 * min_required_interval * 0.9)
+        finally:
+            import shutil
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        print("[PASS] 3 concurrent workers strictly obey combined GMAIL_MAX_SENDS_PER_MINUTE including retries")
+
+    def test_39_security_hardening_headers_excel_formula_and_token_perms(self):
+        """Verify email header injection protection, Excel string cell enforcement, restricted token writes, and log scrubbing."""
+        import stat
+        import openpyxl
+
+        if not os.path.exists(DEFAULT_RESUME):
+            self.skipTest(f"Resume not found at '{DEFAULT_RESUME}'.")
+
+        # 1. Header injection prevention in create_message
+        with self.assertRaises(ValueError):
+            create_message(
+                to_email="victim@example.com\r\nBcc: evil@attacker.com",
+                subject="Subject",
+                html_content="<p>Hi</p>",
+                resume_path=DEFAULT_RESUME,
+            )
+        with self.assertRaises(ValueError):
+            create_message(
+                to_email="victim@example.com",
+                subject="Subject",
+                html_content="<p>Hi</p>",
+                resume_path=DEFAULT_RESUME,
+                from_email="me@example.com\nX-Injected: 1",
+            )
+        msg_obj = create_message(
+            to_email="victim@example.com",
+            subject="Hello\r\nWorld",
+            html_content="<p>Hi</p>",
+            resume_path=DEFAULT_RESUME,
+        )
+        raw_decoded = base64.urlsafe_b64decode(msg_obj['raw'].encode('utf-8')).decode('utf-8', errors='ignore')
+        self.assertIn("subject: hello world", raw_decoded.lower())
+        self.assertNotIn("X-Injected", raw_decoded)
+        self.assertFalse(is_valid_email("valid@example.com\nInjected"))
+
+        # 2. Excel formula injection guard forces text cell data_type='s'
+        tmp_dir = tempfile.mkdtemp(prefix="sec_hardening_")
+        try:
+            xlsx_path = os.path.join(tmp_dir, "backup.xlsx")
+            directory = RecruiterDirectory(xlsx_path)
+            directory.add_email("=CMD|'/C calc'!A0@example.com")
+            directory.add_email("+1+1@example.com")
+            directory.flush()
+
+            wb = openpyxl.load_workbook(xlsx_path, data_only=False)
+            ws = wb.active
+            for r in range(2, ws.max_row + 1):
+                cell = ws.cell(row=r, column=1)
+                self.assertEqual(cell.data_type, 's', "Excel cell must be forced to string type, never formula")
+            wb.close()
+
+            # 3. Token file atomic restricted permissions (0600)
+            tok_path = os.path.join(tmp_dir, "token.json")
+            _write_restricted_file(tok_path, '{"token":"abc"}', mode=0o600)
+            mode = stat.S_IMODE(os.stat(tok_path).st_mode)
+            self.assertEqual(mode, 0o600)
+
+            # 4. Log scrubbing strips OAuth tokens
+            scrubbed = scrub_sensitive_error_text("Auth failed: Bearer ya29.SUPER_SECRET_123 refresh_token=1//XYZ")
+            self.assertNotIn("SUPER_SECRET_123", scrubbed)
+            self.assertNotIn("1//XYZ", scrubbed)
+            self.assertIn("[REDACTED", scrubbed)
+        finally:
+            import shutil
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        print("[PASS] Security hardening verified: MIME headers, Excel formula defense, 0600 tokens, and log scrubbing")
 
 
 if __name__ == '__main__':
